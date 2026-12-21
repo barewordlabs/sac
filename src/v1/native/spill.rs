@@ -343,9 +343,11 @@ impl DiskStack {
 /// Reusable closure copier for exports containing several selected roots.
 /// Hash remapping, physical validation and retained-root counts share a
 /// 16 MiB resident index budget and spill larger graphs to disposable files.
-/// One decoded object and one frame's child table are live at a time, with at
-/// most 1 MiB of the parents that the traversal is inside. A copier with
-/// disk-only metadata keeps no parents.
+/// At most 1 MiB of active traversal parents are retained; when the destination
+/// enables parallel preparation (`prepare_width() >= 2`), a bounded post-order
+/// batch of at most 512 objects and at most half the index memory budget (capped
+/// at 8 MiB) is compressed in parallel before sequential in-order writes. A
+/// copier with disk-only metadata keeps neither parents nor write batches.
 pub struct ClosureCopy {
     pub(super) copied: DiskRefs,
     pending: DiskStack,
@@ -570,6 +572,94 @@ impl ClosureCopy {
         self.copy_root_observing(source, destination, root, resolve, |_, _| {}, cancelled)
     }
 
+    fn commit_verified<D: ObjectStore + ?Sized>(
+        &mut self,
+        destination: &mut D,
+        key: &[u8; 44],
+        reference: ObjectRef,
+        verified: &VerifiedObject,
+        copied: &mut impl FnMut(&D, ObjectRef),
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<()> {
+        let object = verified.object();
+        if self.copied.get(reference.hash)?.is_none() {
+            let children = object
+                .children
+                .iter()
+                .map(|child| {
+                    self.copied
+                        .get(child.hash)?
+                        .ok_or_else(|| corrupt("closure child missing"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let rewritten = destination.put_verified(verified, &children)?;
+            if rewritten.hash != reference.hash {
+                return Err(corrupt("copy identity"));
+            }
+            if children.is_empty() {
+                self.validated
+                    .insert_cancellable(&reference.hash.0, &[0], cancelled)?;
+            }
+            self.copied.insert_cancellable(rewritten, cancelled)?;
+            copied(destination, rewritten);
+        }
+        self.validated.insert_cancellable(key, &[], cancelled)?;
+        Ok(())
+    }
+
+    fn flush_batch<D: ObjectStore + ?Sized>(
+        &mut self,
+        destination: &mut D,
+        batch: &mut CopyBatch,
+        copied: &mut impl FnMut(&D, ObjectRef),
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        if cancelled() {
+            batch.clear();
+            return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
+        }
+        let result = (|| {
+            if batch.writes.len() >= 2 {
+                destination.prepare_verified(&mut batch.writes)?;
+            }
+            for step in &batch.steps {
+                if cancelled() {
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
+                }
+                match step {
+                    BatchStep::Write {
+                        key,
+                        reference,
+                        write_index,
+                    } => {
+                        self.commit_verified(
+                            destination,
+                            key,
+                            *reference,
+                            &batch.writes[*write_index],
+                            copied,
+                            cancelled,
+                        )?;
+                    }
+                    BatchStep::Reused { key, rewritten } => {
+                        self.copied.insert_cancellable(*rewritten, cancelled)?;
+                        copied(destination, *rewritten);
+                        self.validated.insert_cancellable(key, &[], cancelled)?;
+                    }
+                    BatchStep::ValidatedOnly { key } => {
+                        self.validated.insert_cancellable(key, &[], cancelled)?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        batch.clear();
+        result
+    }
+
     /// Report each completed destination subtree. The callback may retain a
     /// placement hint, but readers must still check their own file identity
     /// and committed extent. A callback does not indicate a durable commit.
@@ -598,6 +688,9 @@ impl ClosureCopy {
         } else {
             RETAINED_PARENT_BYTES
         };
+        let batch_max_bytes = (self.index_memory_budget / 2).min(CopyBatch::MAX_BYTES);
+        let batch_enabled = destination.prepare_width() >= 2 && batch_max_bytes > 0;
+        let mut batch = CopyBatch::new();
         let mut parents = std::collections::VecDeque::<(ObjectRef, VerifiedObject)>::new();
         let mut parent_bytes = 0usize;
         let result = (|| {
@@ -608,22 +701,35 @@ impl ClosureCopy {
                 }
                 let key = encode_ref(reference);
                 if !expanded {
-                    if self.validated.get(&key)?.is_some()
-                        && self.copied.get(reference.hash)?.is_some()
+                    if (self.validated.get(&key)?.is_some() || batch.pending_keys.contains(&key))
+                        && (self.copied.get(reference.hash)?.is_some()
+                            || batch.pending_hashes.contains(&reference.hash))
                     {
                         continue;
                     }
                     if active.get(&key)?.is_some() {
                         return Err(corrupt("physical child cycle"));
                     }
+                    if batch.pending_hashes.contains(&reference.hash) {
+                        self.flush_batch(destination, &mut batch, &mut copied, cancelled)?;
+                    }
                     if let Some(rewritten) = resolve(destination, reference)? {
                         if rewritten.hash != reference.hash {
                             return Err(corrupt("reused closure identity"));
                         }
                         destination.validate_reference(rewritten)?;
-                        self.copied.insert_cancellable(rewritten, cancelled)?;
-                        copied(destination, rewritten);
-                        self.validated.insert_cancellable(&key, &[], cancelled)?;
+                        if batch_enabled && !batch.is_empty() {
+                            batch.pending_hashes.insert(rewritten.hash);
+                            batch.pending_keys.insert(key);
+                            batch.steps.push(BatchStep::Reused { key, rewritten });
+                            if batch.steps.len() >= CopyBatch::MAX_STEPS {
+                                self.flush_batch(destination, &mut batch, &mut copied, cancelled)?;
+                            }
+                        } else {
+                            self.copied.insert_cancellable(rewritten, cancelled)?;
+                            copied(destination, rewritten);
+                            self.validated.insert_cancellable(&key, &[], cancelled)?;
+                        }
                         continue;
                     }
                 }
@@ -642,8 +748,8 @@ impl ClosureCopy {
                     Some(verified) => verified,
                     None => source.verified_object(reference)?,
                 };
-                let object = verified.object();
                 if !expanded {
+                    let object = verified.object();
                     validate_core_edges(object, |child| {
                         if cancelled() {
                             return Err(
@@ -675,29 +781,64 @@ impl ClosureCopy {
                 // All strong child occurrences passed their own admission before
                 // this canonical deduplication. Only completed subtrees enter the
                 // reusable physical-validation table.
-                if self.copied.get(reference.hash)?.is_none() {
-                    let children = object
-                        .children
-                        .iter()
-                        .map(|child| {
-                            self.copied
-                                .get(child.hash)?
-                                .ok_or_else(|| corrupt("closure child missing"))
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    let rewritten = destination.put_verified(&verified, &children)?;
-                    if rewritten.hash != reference.hash {
-                        return Err(corrupt("copy identity"));
+                let already_copied = batch.pending_hashes.contains(&reference.hash)
+                    || self.copied.get(reference.hash)?.is_some();
+                if batch_enabled {
+                    if !already_copied {
+                        let size = verified.object().canonical_len();
+                        if size > batch_max_bytes {
+                            self.flush_batch(destination, &mut batch, &mut copied, cancelled)?;
+                            self.commit_verified(
+                                destination,
+                                &key,
+                                reference,
+                                &verified,
+                                &mut copied,
+                                cancelled,
+                            )?;
+                        } else {
+                            if !batch.is_empty() && batch.bytes + size > batch_max_bytes {
+                                self.flush_batch(destination, &mut batch, &mut copied, cancelled)?;
+                            }
+                            let write_index = batch.writes.len();
+                            batch.writes.push(verified);
+                            batch.bytes += size;
+                            batch.pending_hashes.insert(reference.hash);
+                            batch.pending_keys.insert(key);
+                            batch.steps.push(BatchStep::Write {
+                                key,
+                                reference,
+                                write_index,
+                            });
+                            if batch.steps.len() >= CopyBatch::MAX_STEPS
+                                || batch.bytes >= batch_max_bytes
+                            {
+                                self.flush_batch(destination, &mut batch, &mut copied, cancelled)?;
+                            }
+                        }
+                    } else if !batch.is_empty() {
+                        batch.pending_keys.insert(key);
+                        batch.steps.push(BatchStep::ValidatedOnly { key });
+                        if batch.steps.len() >= CopyBatch::MAX_STEPS {
+                            self.flush_batch(destination, &mut batch, &mut copied, cancelled)?;
+                        }
+                    } else {
+                        self.validated.insert_cancellable(&key, &[], cancelled)?;
                     }
-                    if children.is_empty() {
-                        self.validated
-                            .insert_cancellable(&reference.hash.0, &[0], cancelled)?;
-                    }
-                    self.copied.insert_cancellable(rewritten, cancelled)?;
-                    copied(destination, rewritten);
+                } else if !already_copied {
+                    self.commit_verified(
+                        destination,
+                        &key,
+                        reference,
+                        &verified,
+                        &mut copied,
+                        cancelled,
+                    )?;
+                } else {
+                    self.validated.insert_cancellable(&key, &[], cancelled)?;
                 }
-                self.validated.insert_cancellable(&key, &[], cancelled)?;
             }
+            self.flush_batch(destination, &mut batch, &mut copied, cancelled)?;
             self.copied
                 .get(root.hash)?
                 .ok_or_else(|| corrupt("copied root missing"))
@@ -710,6 +851,56 @@ impl ClosureCopy {
                 DiskStack::with_budget(self.pending.resident_limit, self.budget.clone())?;
         }
         result
+    }
+}
+
+enum BatchStep {
+    Write {
+        key: [u8; 44],
+        reference: ObjectRef,
+        write_index: usize,
+    },
+    Reused {
+        key: [u8; 44],
+        rewritten: ObjectRef,
+    },
+    ValidatedOnly {
+        key: [u8; 44],
+    },
+}
+
+struct CopyBatch {
+    steps: Vec<BatchStep>,
+    writes: Vec<VerifiedObject>,
+    bytes: usize,
+    pending_hashes: std::collections::HashSet<ObjectHash>,
+    pending_keys: std::collections::HashSet<[u8; 44]>,
+}
+
+impl CopyBatch {
+    const MAX_STEPS: usize = 512;
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
+
+    fn new() -> Self {
+        Self {
+            steps: Vec::new(),
+            writes: Vec::new(),
+            bytes: 0,
+            pending_hashes: std::collections::HashSet::new(),
+            pending_keys: std::collections::HashSet::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.steps.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.steps.clear();
+        self.writes.clear();
+        self.bytes = 0;
+        self.pending_hashes.clear();
+        self.pending_keys.clear();
     }
 }
 

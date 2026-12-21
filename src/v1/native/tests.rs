@@ -2572,3 +2572,260 @@ fn refresh_read_only_tracks_external_publications_and_preserves_decoded_cache() 
     // Writable store is a no-op.
     assert!(!writer.refresh_read_only().unwrap());
 }
+
+#[cfg(feature = "compression")]
+#[test]
+fn closure_copy_parallel_matches_serial_wire_bytes_and_observer_order() {
+    let mut source = MemoryStore::sealed();
+    let mut leaves = Vec::new();
+    // Mix compressible payloads (repetitive structured bytes) and
+    // incompressible pseudo-random payloads across > 512 objects to force
+    // multiple parallel CopyBatch flushes.
+    for i in 0u32..540 {
+        let mut payload = Vec::with_capacity(2048);
+        if i % 5 == 0 {
+            let mut state =
+                0x9E37_79B9_7F4A_7C15u64 ^ u64::from(i).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            for _ in 0..256 {
+                state ^= state >> 12;
+                state ^= state << 25;
+                state ^= state >> 27;
+                payload.extend_from_slice(&state.wrapping_mul(0x2545_F491_4F6C_DD1D).to_le_bytes());
+            }
+        } else {
+            let tag = format!("compressible-record-{i:04}-pattern-");
+            while payload.len() < 2048 {
+                payload.extend_from_slice(tag.as_bytes());
+            }
+            payload.truncate(2048);
+        }
+        leaves.push(source.put(7, 1, &payload, &[]).unwrap());
+    }
+    // Build a multi-level DAG with shared diamond references inside the same batch.
+    let mut groups = Vec::new();
+    for chunk_idx in 0..54 {
+        let start = chunk_idx * 10;
+        let mut children = leaves[start..start + 10].to_vec();
+        // Shared diamond child referenced by adjacent groups.
+        children.push(leaves[(start + 13) % leaves.len()]);
+        let meta = format!("group-{chunk_idx:03}-{}", "metadata-".repeat(64));
+        groups.push(source.put(65000, 1, meta.as_bytes(), &children).unwrap());
+    }
+    let mid_left = source
+        .put(
+            65001,
+            1,
+            &"left-branch-".repeat(128).into_bytes(),
+            &groups[..27],
+        )
+        .unwrap();
+    let mid_right = source
+        .put(
+            65001,
+            1,
+            &"right-branch-".repeat(128).into_bytes(),
+            &groups[25..],
+        )
+        .unwrap();
+    let dag_root = source
+        .put(
+            65002,
+            1,
+            &"root-header-".repeat(128).into_bytes(),
+            &[mid_left, mid_right, groups[0]],
+        )
+        .unwrap();
+    let snap_root = snapshot(&mut source, &"snapshot-payload-".repeat(256).into_bytes());
+
+    let run_copy = |threads: usize| -> (Vec<u8>, Vec<ObjectRef>, ObjectRef) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.sac");
+        let mut dest = NativeStore::create_live(&path, [42; 16]).unwrap();
+        dest.set_compression_level(3);
+        dest.set_encode_threads(threads);
+
+        // Pre-copy a subset of groups into `dest` so the main copy exercises
+        // interleaved `resolve` reuse (`BatchStep::Reused`) inside active batches.
+        let mut reused_map = std::collections::HashMap::new();
+        let mut seed_copy = ClosureCopy::new().unwrap();
+        for &g in &[groups[2], groups[15], groups[40]] {
+            let dst_g = seed_copy.copy_root(&source, &mut dest, g).unwrap();
+            reused_map.insert(g, dst_g);
+        }
+
+        let mut observed = Vec::new();
+        let mut copy = ClosureCopy::new().unwrap();
+        let copied_dag = copy
+            .copy_root_observing(
+                &source,
+                &mut dest,
+                dag_root,
+                |_store, r| Ok(reused_map.get(&r).copied()),
+                |store, r| {
+                    store.validate_reference(r).unwrap();
+                    observed.push(r);
+                },
+                &|| false,
+            )
+            .unwrap();
+        let copied_snap = copy
+            .copy_root_observing(
+                &source,
+                &mut dest,
+                snap_root,
+                |_, _| Ok(None),
+                |_store, r| observed.push(r),
+                &|| false,
+            )
+            .unwrap();
+        dest.publish(copied_snap).unwrap();
+        dest.validate().unwrap();
+        assert_eq!(dest.get(copied_dag).unwrap().hash(), dag_root.hash);
+        drop(dest);
+
+        let reopened = NativeStore::open(&path, false).unwrap();
+        reopened.validate().unwrap();
+        assert_eq!(reopened.get(copied_dag).unwrap().children.len(), 3);
+        drop(reopened);
+
+        let file_bytes = std::fs::read(&path).unwrap();
+        (file_bytes, observed, copied_dag)
+    };
+
+    let (bytes_1, obs_1, root_1) = run_copy(1);
+    let (bytes_4, obs_4, root_4) = run_copy(4);
+    assert_eq!(root_1, root_4);
+    assert_eq!(obs_1, obs_4);
+    assert_eq!(bytes_1, bytes_4);
+}
+
+#[cfg(feature = "compression")]
+#[test]
+fn closure_copy_parallel_edge_cases_and_cancellation() {
+    // 1. Single-leaf tiny closure matches byte-for-byte.
+    let mut tiny_src = MemoryStore::sealed();
+    let leaf = tiny_src
+        .put(7, 1, &"tiny-leaf-".repeat(128).into_bytes(), &[])
+        .unwrap();
+    let copy_tiny = |threads: usize| -> Vec<u8> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tiny.sac");
+        let mut dest = NativeStore::create_live(&path, [7; 16]).unwrap();
+        dest.set_compression_level(3);
+        dest.set_encode_threads(threads);
+        let mut copy = ClosureCopy::new().unwrap();
+        let r = copy.copy_root(&tiny_src, &mut dest, leaf).unwrap();
+        assert_eq!(r.hash, leaf.hash);
+        let snap = snapshot(&mut dest, b"tiny-snap");
+        dest.publish(snap).unwrap();
+        drop(dest);
+        std::fs::read(&path).unwrap()
+    };
+    assert_eq!(copy_tiny(1), copy_tiny(4));
+
+    // 2. Distinct physical occurrences with the same hash + oversized object
+    // exceeding a tight `index_memory_budget` + disk-only spilled copier.
+    let src_dir = tempfile::tempdir().unwrap();
+    let mut raw_src = NativeStore::create_live(src_dir.path().join("raw.sac"), [9; 16]).unwrap();
+    raw_src.set_compression_level(0);
+    let dup_payload = "duplicate-payload-".repeat(100).into_bytes();
+    let dup_a = raw_src.put(7, 1, &dup_payload, &[]).unwrap();
+    raw_src.discard_disposable_caches();
+    let dup_b = raw_src.put(7, 1, &dup_payload, &[]).unwrap();
+    assert_eq!(dup_a.hash, dup_b.hash);
+    assert_ne!(dup_a.address, dup_b.address);
+    let big = raw_src
+        .put(7, 1, &"oversized-payload-".repeat(512).into_bytes(), &[])
+        .unwrap();
+    let mut children = vec![dup_a, big, dup_b];
+    for i in 0u32..32 {
+        children.push(
+            raw_src
+                .put(
+                    7,
+                    1,
+                    format!("child-{i:03}-{}", "x".repeat(512)).as_bytes(),
+                    &[],
+                )
+                .unwrap(),
+        );
+    }
+    let root = raw_src.put(65000, 1, b"edge-case-root", &children).unwrap();
+
+    let copy_edge =
+        |threads: usize, tight_budget: bool, spilled: bool| -> (Vec<u8>, Vec<ObjectRef>) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("edge.sac");
+            let mut dest = NativeStore::create_live(&path, [11; 16]).unwrap();
+            dest.set_compression_level(3);
+            dest.set_encode_threads(threads);
+            let mut copy = if spilled {
+                ClosureCopy::new_spilled().unwrap()
+            } else {
+                let mut c = ClosureCopy::new().unwrap();
+                if tight_budget {
+                    c.set_index_memory_budget(4 * 1024).unwrap();
+                }
+                c
+            };
+            let mut observed = Vec::new();
+            copy.copy_root_observing(
+                &raw_src,
+                &mut dest,
+                root,
+                |_, _| Ok(None),
+                |_, r| observed.push(r),
+                &|| false,
+            )
+            .unwrap();
+            let snap = snapshot(&mut dest, b"edge-snap");
+            dest.publish(snap).unwrap();
+            drop(dest);
+            (std::fs::read(&path).unwrap(), observed)
+        };
+
+    let (serial_bytes, serial_obs) = copy_edge(1, false, false);
+    assert_eq!(
+        copy_edge(4, false, false),
+        (serial_bytes.clone(), serial_obs.clone())
+    );
+    assert_eq!(
+        copy_edge(4, true, false),
+        (serial_bytes.clone(), serial_obs.clone())
+    );
+    assert_eq!(copy_edge(4, false, true), (serial_bytes, serial_obs));
+
+    // 3. Mid-batch observer cancellation stops at the exact same step as serial.
+    let copy_cancel = |threads: usize| -> usize {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cancel.sac");
+        let mut dest = NativeStore::create_live(&path, [13; 16]).unwrap();
+        dest.set_compression_level(3);
+        dest.set_encode_threads(threads);
+        let mut copy = ClosureCopy::new().unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut count = 0usize;
+        let err = copy
+            .copy_root_observing(
+                &raw_src,
+                &mut dest,
+                root,
+                |_, _| Ok(None),
+                |_, _| {
+                    count += 1;
+                    if count == 5 {
+                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                },
+                &|| stop.load(std::sync::atomic::Ordering::Relaxed),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Io(ref io) if io.kind() == std::io::ErrorKind::Interrupted
+        ));
+        count
+    };
+    assert_eq!(copy_cancel(1), 5);
+    assert_eq!(copy_cancel(4), 5);
+}

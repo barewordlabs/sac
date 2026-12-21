@@ -1392,16 +1392,16 @@ impl NativeStore {
             &object.children,
             self.compression_level,
         );
-        self.append_encoded(object.into(), hash, None, None, true)
+        self.append_encoded(object.into(), hash, None, StoredPayload::Encode, true)
     }
     /// `prepared` is the frame of `object` at this store's compression level.
-    /// `compressed` is the Zstandard encoding of its canonical bytes.
+    /// `stored` carries an authenticated or pre-encoded payload choice.
     fn append_encoded(
         &mut self,
         object: AppendObject<'_>,
         hash: ObjectHash,
         prepared: Option<Vec<u8>>,
-        compressed: Option<&[u8]>,
+        stored: StoredPayload<'_>,
         retain_payload: bool,
     ) -> Result<ObjectRef> {
         let AppendObject {
@@ -1410,12 +1410,15 @@ impl NativeStore {
             bytes,
             children,
         } = object;
-        let frame: &[u8] = match (&prepared, compressed) {
+        let frame: &[u8] = match (&prepared, stored) {
             (Some(frame), _) => frame,
-            (None, Some(compressed)) => self
+            (None, StoredPayload::Compressed(compressed)) => self
                 .encoder
                 .encode_stored(kind, version, &bytes, &children, hash, compressed)?,
-            (None, None) => self.encoder.encode_parts(
+            (None, StoredPayload::Raw) => self
+                .encoder
+                .encode_parts(kind, version, &bytes, &children, 0, hash)?,
+            (None, StoredPayload::Encode) => self.encoder.encode_parts(
                 kind,
                 version,
                 &bytes,
@@ -1664,6 +1667,7 @@ impl ObjectStore for NativeStore {
             hash: reference.hash,
             object,
             compressed,
+            prepared: None,
         })
     }
     fn put(
@@ -1673,7 +1677,16 @@ impl ObjectStore for NativeStore {
         bytes: &[u8],
         children: &[ObjectRef],
     ) -> Result<ObjectRef> {
-        self.put_checked_edges(kind, version, bytes, children, None, None, None, true)
+        self.put_checked_edges(
+            kind,
+            version,
+            bytes,
+            children,
+            None,
+            None,
+            StoredPayload::Encode,
+            true,
+        )
     }
     fn prepare_width(&self) -> usize {
         self.encode_threads
@@ -1782,7 +1795,101 @@ impl ObjectStore for NativeStore {
         {
             return Ok(reference);
         }
-        self.append_encoded(object.into(), hash, frame, None, true)
+        self.append_encoded(object.into(), hash, frame, StoredPayload::Encode, true)
+    }
+    fn prepare_verified(&self, objects: &mut [VerifiedObject]) -> Result<()> {
+        let level = self.compression_level;
+        if level == 0 || self.encode_threads < 2 || objects.len() < 2 {
+            return Ok(());
+        }
+        if self.check_writable().is_err() {
+            return Ok(());
+        }
+        let root_hash = self.root().map(|p| p.root.hash);
+        let snapshot_hash = self.reader.snapshot().map(|r| r.hash);
+        let mut work = Vec::new();
+        for (index, source) in objects.iter().enumerate() {
+            if source.compressed.is_some()
+                || matches!(
+                    source.prepared,
+                    Some(
+                        PreparedVerified::Compressed { level: l, .. }
+                            | PreparedVerified::Raw { level: l }
+                    ) if l == level
+                )
+            {
+                continue;
+            }
+            let object = source.object();
+            if matches!(object.kind, 1 | 2) {
+                continue;
+            }
+            if check_input(&object.bytes, &object.children).is_err() {
+                continue;
+            }
+            let hash = source.hash();
+            if root_hash == Some(hash)
+                || snapshot_hash == Some(hash)
+                || self.recent.get(hash)?.is_some()
+            {
+                continue;
+            }
+            work.push(index);
+        }
+        let threads = self.encode_threads.min(work.len());
+        if threads < 2 {
+            return Ok(());
+        }
+        let objects_ref: &[VerifiedObject] = objects;
+        let work_ref: &[usize] = &work;
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let encode = || -> Vec<(usize, PreparedVerified)> {
+            let mut encoder = wire::FrameEncoder::default();
+            let mut encoded = Vec::new();
+            loop {
+                let slot = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&index) = work_ref.get(slot) else {
+                    return encoded;
+                };
+                let object = objects_ref[index].object();
+                match encoder.compress_canonical_parts(
+                    object.kind,
+                    object.version,
+                    &object.bytes,
+                    &object.children,
+                    level,
+                ) {
+                    Ok(Some(bytes)) => {
+                        encoded.push((index, PreparedVerified::Compressed { level, bytes }));
+                    }
+                    Ok(None) => {
+                        encoded.push((index, PreparedVerified::Raw { level }));
+                    }
+                    Err(_) => {
+                        // Leave `prepared` unset so sequential `put_verified`
+                        // reports the exact error in caller order.
+                    }
+                }
+            }
+        };
+        let groups = std::thread::scope(|scope| {
+            let workers: Vec<_> = (1..threads).map(|_| scope.spawn(encode)).collect();
+            let mut groups = vec![encode()];
+            for worker in workers {
+                groups.push(
+                    worker
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                );
+            }
+            groups
+        });
+        for group in groups {
+            for (index, prepared) in group {
+                objects[index].prepared = Some(prepared);
+            }
+        }
+        Ok(())
     }
     fn put_unretained(
         &mut self,
@@ -1791,7 +1898,16 @@ impl ObjectStore for NativeStore {
         bytes: &[u8],
         children: &[ObjectRef],
     ) -> Result<ObjectRef> {
-        self.put_checked_edges(kind, version, bytes, children, None, None, None, false)
+        self.put_checked_edges(
+            kind,
+            version,
+            bytes,
+            children,
+            None,
+            None,
+            StoredPayload::Encode,
+            false,
+        )
     }
     fn put_verified(
         &mut self,
@@ -1800,6 +1916,21 @@ impl ObjectStore for NativeStore {
     ) -> Result<ObjectRef> {
         source.validate_children(children)?;
         let object = source.object();
+        let stored = if let Some(compressed) = source.compressed.as_ref() {
+            StoredPayload::Compressed(compressed.as_slice())
+        } else {
+            match source.prepared.as_ref() {
+                Some(PreparedVerified::Compressed { level, bytes })
+                    if *level == self.compression_level =>
+                {
+                    StoredPayload::Compressed(bytes.as_slice())
+                }
+                Some(PreparedVerified::Raw { level }) if *level == self.compression_level => {
+                    StoredPayload::Raw
+                }
+                _ => StoredPayload::Encode,
+            }
+        };
         self.put_checked_edges(
             object.kind,
             object.version,
@@ -1807,7 +1938,7 @@ impl ObjectStore for NativeStore {
             children,
             None,
             Some(source.hash()),
-            source.compressed.as_ref().map(|bytes| bytes.as_slice()),
+            stored,
             true,
         )
     }
@@ -1825,7 +1956,7 @@ impl ObjectStore for NativeStore {
             children,
             None,
             Some(source.hash()),
-            None,
+            StoredPayload::Encode,
             true,
         )
     }
@@ -1918,8 +2049,16 @@ impl ObjectStore for NativeStore {
                 .sum();
             drop(cache);
             if unverified_bytes <= u64::from(source.parent.address.length) * 2 {
-                return self
-                    .put_checked_edges(kind, version, bytes, children, None, None, None, true);
+                return self.put_checked_edges(
+                    kind,
+                    version,
+                    bytes,
+                    children,
+                    None,
+                    None,
+                    StoredPayload::Encode,
+                    true,
+                );
             }
             // Reauthenticate this one parent occurrence without inserting any
             // child/layout status into a shared cache. This also detects a
@@ -1953,10 +2092,16 @@ impl ObjectStore for NativeStore {
             children,
             Some(source),
             None,
-            None,
+            StoredPayload::Encode,
             true,
         )
     }
+}
+
+enum StoredPayload<'a> {
+    Encode,
+    Compressed(&'a [u8]),
+    Raw,
 }
 
 impl NativeStore {
@@ -2094,7 +2239,7 @@ impl NativeStore {
         children: &[ObjectRef],
         source: Option<&RewriteSource>,
         authenticated_hash: Option<ObjectHash>,
-        compressed: Option<&[u8]>,
+        stored: StoredPayload<'_>,
         retain_payload: bool,
     ) -> Result<ObjectRef> {
         self.check_writable()?;
@@ -2182,14 +2327,25 @@ impl NativeStore {
         {
             return Ok(reference);
         }
-        // Zstandard bytes that a source authenticated as this object are
+        // Zstandard bytes that a source authenticated as this object (or that
+        // `prepare_verified` encoded at this store's compression level) are
         // what this store's encoder makes from the same canonical bytes.
         // Store them again unless this store would keep the object raw.
-        let compressed = compressed.filter(|&stored| {
-            self.compression_level != 0
-                && !matches!(kind, 1 | 2)
-                && stored.len() < 8 + 32 * children.len() + bytes.len()
-        });
+        let stored = match stored {
+            StoredPayload::Compressed(bytes_zst)
+                if self.compression_level != 0
+                    && !matches!(kind, 1 | 2)
+                    && bytes_zst.len() < 8 + 32 * children.len() + bytes.len() =>
+            {
+                StoredPayload::Compressed(bytes_zst)
+            }
+            StoredPayload::Compressed(_) => StoredPayload::Encode,
+            StoredPayload::Raw if self.compression_level == 0 || matches!(kind, 1 | 2) => {
+                StoredPayload::Encode
+            }
+            StoredPayload::Raw => StoredPayload::Raw,
+            StoredPayload::Encode => StoredPayload::Encode,
+        };
         self.append_encoded(
             AppendObject {
                 kind,
@@ -2199,7 +2355,7 @@ impl NativeStore {
             },
             hash,
             None,
-            compressed,
+            stored,
             retain_payload,
         )
     }
@@ -2579,6 +2735,7 @@ impl ObjectStore for NativeReader {
             hash: reference.hash,
             object,
             compressed,
+            prepared: None,
         })
     }
     fn put(&mut self, _: u16, _: u16, _: &[u8], _: &[ObjectRef]) -> Result<ObjectRef> {
@@ -3560,6 +3717,7 @@ impl NativeStore {
             target.cache = self.cache.clone();
             target.io = self.io.clone();
             target.compression_level = self.compression_level;
+            target.encode_threads = self.encode_threads;
             target.recent = DiskRefs::with_budget(
                 self.recent.0.resident_limit(),
                 target.recent.0.budget.clone(),
@@ -3852,6 +4010,7 @@ impl NativeStore {
         job.target.compaction_active = self.compaction_active.clone();
         // The caller may change append policy while the candidate is copying.
         job.target.compression_level = self.compression_level;
+        job.target.encode_threads = self.encode_threads;
         *self.generation.next.lock().unwrap() = Some(remap);
         std::mem::swap(self, &mut job.target);
         self.poisoned = false;

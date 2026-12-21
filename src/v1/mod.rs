@@ -282,6 +282,12 @@ pub struct PhysicalReadScope {
     pub end: u64,
 }
 
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
+pub(crate) enum PreparedVerified {
+    Compressed { level: i32, bytes: Vec<u8> },
+    Raw { level: i32 },
+}
+
 /// Immutable canonical bytes whose identity was authenticated by a store read.
 /// Physical locators remain source-specific: a copy may change them only while
 /// preserving the complete ordered child identity sequence. This capability
@@ -294,6 +300,11 @@ pub struct VerifiedObject {
     // instead of compressing the same canonical bytes.
     #[cfg_attr(not(feature = "native"), allow(dead_code))]
     compressed: Option<Arc<Vec<u8>>>,
+    // Pre-encoded payload produced by `ObjectStore::prepare_verified` at one
+    // compression level. Used by `put_verified` only when the destination's
+    // compression level still matches.
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
+    prepared: Option<PreparedVerified>,
 }
 /// Borrowed canonical bytes authenticated by a source visit. Only their ordered
 /// child identities may be retained when a destination relocates the object.
@@ -432,6 +443,7 @@ pub trait ObjectStore {
             hash: reference.hash,
             object: self.get_verified_shared(reference)?,
             compressed: None,
+            prepared: None,
         })
     }
     /// Authenticated kind and version of one exact physical occurrence. Native
@@ -519,6 +531,13 @@ pub trait ObjectStore {
     fn put_prepared(&mut self, prepared: PreparedObject) -> Result<ObjectRef> {
         let object = prepared.object;
         self.put(object.kind, object.version, &object.bytes, &[])
+    }
+    /// Pre-encode a batch of authenticated objects before their `put_verified`
+    /// calls. A store with multiple encoder threads compresses canonical bytes
+    /// in parallel while `put_verified` still appends frames sequentially in
+    /// exact caller order, preserving byte-for-byte wire identity.
+    fn prepare_verified(&self, _objects: &mut [VerifiedObject]) -> Result<()> {
+        Ok(())
     }
     /// Copy authenticated canonical bytes, relocating only child occurrences.
     /// The destination still admits every physical child normally. Adapters

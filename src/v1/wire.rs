@@ -690,6 +690,53 @@ impl FrameEncoder {
             ),
         }
     }
+    /// Compress an authenticated object's canonical bytes at `level`, returning
+    /// `Some(zstd_bytes)` when Zstandard shrinks the canonical bytes or `None`
+    /// when the frame should be stored raw. Depends only on canonical parts
+    /// (independent of child physical locators) and matches `encode_parts`
+    /// byte-for-byte.
+    #[cfg(feature = "native")]
+    pub(crate) fn compress_canonical_parts(
+        &mut self,
+        kind: u16,
+        version: u16,
+        bytes: &[u8],
+        children: &[ObjectRef],
+        level: i32,
+    ) -> Result<Option<Vec<u8>>> {
+        super::schema::validate_core_shape(kind, version, bytes, children.len())?;
+        if matches!(kind, 1 | 2) || level == 0 {
+            return Ok(None);
+        }
+        self.canonical_hash = None;
+        self.prepare_canonical(kind, version, bytes, children);
+        let canonical = &self.canonical[super::OBJECT_HASH_DOMAIN.len()..];
+        let bound = zstd::zstd_safe::compress_bound(canonical.len());
+        self.frame.clear();
+        self.frame.reserve(bound);
+        let mut output = std::io::Cursor::new(&mut self.frame);
+        let slot = usize::from(canonical.len() > 4096);
+        let compressor = self.compressors[slot].get_or_insert_with(zstd::zstd_safe::CCtx::create);
+        if self.compression_levels[slot] != Some(level) {
+            compressor
+                .set_parameter(zstd::zstd_safe::CParameter::CompressionLevel(level))
+                .map_err(|code| std::io::Error::other(zstd::zstd_safe::get_error_name(code)))?;
+            self.compression_levels[slot] = Some(level);
+        }
+        let result = compressor.compress2(&mut output, canonical);
+        if result.is_err() {
+            compressor
+                .reset(zstd::zstd_safe::ResetDirective::SessionOnly)
+                .map_err(|code| std::io::Error::other(zstd::zstd_safe::get_error_name(code)))?;
+        }
+        let written =
+            result.map_err(|code| std::io::Error::other(zstd::zstd_safe::get_error_name(code)))?;
+        if written < canonical.len() {
+            Ok(Some(self.frame[..written].to_vec()))
+        } else {
+            Ok(None)
+        }
+    }
     /// A frame from the Zstandard bytes of another frame. A
     /// decoder authenticated those bytes as the canonical bytes of this
     /// object; only the child locators differ.
