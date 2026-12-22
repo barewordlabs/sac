@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.90"
 license = "Apache-2.0"
 description = "Content-addressed registry for sealed SAC1 artifacts"
-repository = "https://github.com/bryanmatteson/sac"
+repository = "https://github.com/barewordlabs/sac"
 
 [dependencies]
 sac = { path = "..", version = "0.2", default-features = false, features = ["native"] }

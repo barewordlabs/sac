@@ -46,7 +46,7 @@ a different project. Use a Git dependency and pin a commit:
 
 ```toml
 [dependencies]
-sac = { git = "https://github.com/bryanmatteson/sac", rev = "<commit>" }
+sac = { git = "https://github.com/barewordlabs/sac", rev = "<commit>" }
 ```
 
 To build or install the `sac` command-line tool from a checkout:

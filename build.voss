@@ -144,7 +144,6 @@ output = build {
         arguments = ["--registry", "target/sac-registry-dev", "serve", "--listen", "{var:registry_listen}", "--writable"]
         build_dependencies = ["sac-registry-dev"]
         ready_tcp = "127.0.0.1:8788"
-        reload = DevReload.Restart
     })
 
     // -----------------------------------------------------------------------
@@ -210,7 +209,7 @@ output = build {
         provider = "github-release"
         depends_on = ["bundle-release"]
         secrets = ["GH_TOKEN"]
-        config = ["VOSS_STAGE_REPO": "bryanmatteson/sac"]
+        config = ["VOSS_STAGE_REPO": "barewordlabs/sac"]
         description = "Upload verified SAC release bundle to GitHub Releases"
     })
 
