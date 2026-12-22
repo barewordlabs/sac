@@ -31,6 +31,14 @@ voss build ci               # run rust, core-only, features, and package checks
 voss build rust python --define python=.venv/bin/python
 ```
 
+The HTTP and registry tests bind to loopback. If Voss denies the bind,
+run the full suite on a trusted checkout with host networking enabled.
+This disables child isolation for that invocation.
+
+```sh
+voss build --allow-host-network --define python=.venv/bin/python rust core-only features msrv fuzz-build package python
+```
+
 You can run all CI jobs, list them, or select individual jobs through the shell runner:
 
 ```sh

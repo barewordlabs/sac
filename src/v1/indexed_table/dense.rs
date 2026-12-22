@@ -154,11 +154,7 @@ impl Dense {
         self.max_shard * 3 + BLOCKS_PER_SHARD * DIRECTORY_ENTRY * 3 + MAX_BLOCK
     }
 
-    pub(super) fn partition_keys<'keys>(
-        self,
-        mut keys: &'keys [u32],
-        mut max_parts: usize,
-    ) -> Vec<&'keys [u32]> {
+    pub(super) fn partition_keys(self, mut keys: &[u32], mut max_parts: usize) -> Vec<&[u32]> {
         let group = |key: u32| match key.checked_sub(self.first) {
             None => 0,
             Some(key) if (key as usize) < self.count => key as usize / ROWS_PER_SHARD + 1,
