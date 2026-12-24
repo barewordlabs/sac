@@ -21,7 +21,7 @@ usage:
   sac extract <archive|-> <new-directory>
   sac unpack <archive|-> <new-destination>
   sac recover <archive|-> <new-destination>
-  sac read <archive|URL|-> <resource> [--offset N] [--length N] [--http-statistics]
+  sac read <archive|URL|-> <resource> [--offset N] [--length N] [--http-statistics] [--token-env NAME]
   sac compact-in-place <live-archive>
   sac reclaim <live-archive> [--no-punch]
   sac compact <archive|-> <new-archive|-> [--strip-local] [--preserve-encoding]
@@ -39,7 +39,8 @@ usage:
   sac metadata export <archive|-> <new-directory>
   sac inspect <archive> [--validate-profiles]
   sac registry <command> [options]
-  sac privacy-wrap <sealed-archive> <new-wrapper> --recipient age1... [--recipient ...]
+  sac privacy-keygen <new-identity-file>
+  sac privacy-wrap <sealed-archive> <new-wrapper> --recipient age1pq1... [--recipient ...]
   sac privacy-open <wrapper> <new-sealed-archive> --identity <key-file> [--identity ...]
 
 Common limits: --max-input-bytes N --max-output-bytes N --max-temp-bytes N
@@ -98,6 +99,7 @@ struct Args {
     recovery_block_size: u64,
     embedded_recovery: bool,
     http_statistics: bool,
+    token_env: Option<String>,
     recipients: Vec<String>,
     identities: Vec<PathBuf>,
 }
@@ -149,6 +151,7 @@ impl Args {
             recovery_block_size: 16 << 10,
             embedded_recovery: false,
             http_statistics: false,
+            token_env: None,
             recipients: Vec::new(),
             identities: Vec::new(),
         };
@@ -222,6 +225,20 @@ impl Args {
                     ));
                 }
                 out.http_statistics = true;
+                continue;
+            }
+            if !literal && argument == "--token-env" {
+                if out.command != "read" {
+                    return Err(failure("Usage", "--token-env is only valid with read"));
+                }
+                let name = arguments
+                    .next()
+                    .and_then(|name| name.into_string().ok())
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(|| {
+                        failure("Usage", "--token-env requires an environment variable name")
+                    })?;
+                out.token_env = Some(name);
                 continue;
             }
             if !literal && argument == "--preserve-encoding" {
@@ -318,7 +335,8 @@ impl Args {
             "help" | "--help" | "-h" => return Ok(out),
             "pack" | "extract" | "unpack" | "recover" | "recover-live" | "salvage" | "read"
             | "compact" | "privacy-wrap" | "privacy-open" => 2,
-            "list" | "verify" | "inspect" | "compact-in-place" | "reclaim" | "metadata-list" => 1,
+            "list" | "verify" | "inspect" | "compact-in-place" | "reclaim" | "metadata-list"
+            | "privacy-keygen" => 1,
             "metadata-get" | "metadata-remove" | "metadata-export" => 2,
             "metadata-set" => 3,
             "recovery-repair" => {
@@ -492,6 +510,13 @@ pub fn main_with_args(
     let result = if arguments.peek().is_some_and(|arg| arg == "registry") {
         arguments.next();
         run_registry(arguments)
+    } else if arguments
+        .peek()
+        .is_some_and(|arg| arg == "--version" || arg == "-V")
+    {
+        writeln!(io::stdout().lock(), "sac {}", env!("CARGO_PKG_VERSION"))
+            .map(|()| ExitCode::SUCCESS)
+            .map_err(Into::into)
     } else {
         Args::parse(arguments)
             .and_then(|args| run(args, command_name))
@@ -1051,7 +1076,10 @@ fn execute(args: Args) -> Result<()> {
             "same-file maintenance is supported on Unix hosts",
         ));
     }
-    if matches!(args.command.as_str(), "privacy-wrap" | "privacy-open") {
+    if matches!(
+        args.command.as_str(),
+        "privacy-keygen" | "privacy-wrap" | "privacy-open"
+    ) {
         #[cfg(feature = "privacy-age")]
         {
             let budgets = sac::v1::privacy::PrivacyLimits {
@@ -1066,6 +1094,13 @@ fn execute(args: Args) -> Result<()> {
                     "Usage",
                     "privacy commands require regular file paths",
                 ));
+            }
+            if args.command == "privacy-keygen" {
+                let path = Path::new(&args.paths[0]);
+                let recipient = sac::v1::privacy::create_identity(path)?;
+                return emit(
+                    &json!({"schema":"sac.privacy.v1","operation":args.command,"output":path.display().to_string(),"recipient":recipient}),
+                );
             }
             if args.command == "privacy-wrap" {
                 sac::v1::privacy::wrap_file(
@@ -1216,10 +1251,10 @@ fn execute(args: Args) -> Result<()> {
             "HTTP reads require building sac with --features http",
         ));
     }
-    if args.http_statistics {
+    if args.http_statistics || args.token_env.is_some() {
         return Err(failure(
             "Usage",
-            "--http-statistics requires an HTTP source",
+            "--http-statistics and --token-env require an HTTP source",
         ));
     }
     let input = Input::open(&args.paths[0], &args)?;
@@ -1765,7 +1800,20 @@ fn read_http(args: &Args) -> Result<()> {
         max_wire_bytes: args.max_input,
         ..HttpLimits::interactive()
     };
-    let source = HttpSource::open(url, policy)?;
+    // Naming the variable makes sending a token to this URL an explicit choice.
+    let token = args
+        .token_env
+        .as_ref()
+        .map(|name| {
+            std::env::var(name).map_err(|_| {
+                failure(
+                    "Usage",
+                    format!("--token-env: {name} is not set to UTF-8 text"),
+                )
+            })
+        })
+        .transpose()?;
+    let source = HttpSource::open_with_token(url, policy, token.as_deref())?;
     if source.len()? > args.max_input {
         return Err(failure(
             "LimitExceeded",

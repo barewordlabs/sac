@@ -1,7 +1,7 @@
 #![cfg(feature = "privacy-age")]
 use age::secrecy::ExposeSecret;
 use sac::v1::{
-    MemoryStore,
+    Error, MemoryStore,
     privacy::{self, PrivacyLimits},
     resources::ArchiveBuilder,
 };
@@ -25,8 +25,33 @@ fn inner(path: &Path) -> Vec<u8> {
     fs::write(path, &bytes).unwrap();
     bytes
 }
+/// A well-formed wrapper around any ciphertext and capability version.
+fn outer(ciphertext: &[u8], version: u32, extra: bool) -> Vec<u8> {
+    use sac::v1::resources::{self, Feature};
+    let mut store = MemoryStore::sealed();
+    let mut builder = ArchiveBuilder::new(&mut store);
+    builder
+        .add_file(&[b"payload.age".to_vec()], ciphertext)
+        .unwrap();
+    if extra {
+        builder
+            .add_file(&[b"hidden".to_vec()], b"unexpected")
+            .unwrap();
+    }
+    let root = builder.directory_root().unwrap();
+    drop(builder);
+    let feature = Feature {
+        scope: None,
+        id: "sac.privacy.age".into(),
+        version,
+        required: false,
+    };
+    let snapshot = resources::snapshot(&mut store, root, vec![], vec![feature]).unwrap();
+    store.publish(snapshot).unwrap();
+    store.as_bytes().to_vec()
+}
 fn identity(dir: &Path, name: &str) -> (String, PathBuf) {
-    let key = age::x25519::Identity::generate();
+    let key = age::pq::Identity::generate();
     let path = dir.join(name);
     fs::write(
         &path,
@@ -183,7 +208,7 @@ fn age_ciphertext_is_independently_decryptable_and_nested_wrappers_rejected() {
         .lines()
         .find(|l| !l.starts_with('#'))
         .unwrap()
-        .parse::<age::x25519::Identity>()
+        .parse::<age::pq::Identity>()
         .unwrap();
     assert_eq!(age::decrypt(&identity, &ciphertext).unwrap(), original);
     assert!(
@@ -249,39 +274,13 @@ fn multi_extent_payload_and_header_budget() {
 }
 #[test]
 fn valid_outer_wrapper_cannot_publish_invalid_decrypted_inner_or_extra_resource() {
-    use sac::v1::resources::{self, Feature};
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let (recipient, key) = identity(d, "key");
-    let recipient = recipient.parse::<age::x25519::Recipient>().unwrap();
+    let recipient = recipient.parse::<age::pq::Recipient>().unwrap();
     for extra in [false, true] {
         let ciphertext = age::encrypt(&recipient, b"not a sealed SAC1 stream").unwrap();
-        let mut store = MemoryStore::sealed();
-        let mut builder = ArchiveBuilder::new(&mut store);
-        builder
-            .add_file(&[b"payload.age".to_vec()], &ciphertext)
-            .unwrap();
-        if extra {
-            builder
-                .add_file(&[b"hidden".to_vec()], b"unexpected")
-                .unwrap();
-        }
-        let root = builder.directory_root().unwrap();
-        drop(builder);
-        let snapshot = resources::snapshot(
-            &mut store,
-            root,
-            vec![],
-            vec![Feature {
-                scope: None,
-                id: "sac.privacy.age".into(),
-                version: 1,
-                required: false,
-            }],
-        )
-        .unwrap();
-        store.publish(snapshot).unwrap();
-        fs::write(d.join("malformed.sac"), store.as_bytes()).unwrap();
+        fs::write(d.join("malformed.sac"), outer(&ciphertext, 2, extra)).unwrap();
         assert!(
             privacy::open_file(
                 d.join("malformed.sac"),
@@ -295,12 +294,154 @@ fn valid_outer_wrapper_cannot_publish_invalid_decrypted_inner_or_extra_resource(
     }
 }
 
+/// The helper above makes wrappers that open, so its other uses fail for the
+/// reason that they test.
+#[test]
+fn wrapper_versions_are_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let original = inner(&d.join("inner.sac"));
+    let (recipient, key) = identity(d, "key");
+    let recipient = recipient.parse::<age::pq::Recipient>().unwrap();
+    let ciphertext = age::encrypt(&recipient, &original).unwrap();
+    let open = |version: u32| {
+        let name = d.join(format!("version-{version}.sac"));
+        fs::write(&name, outer(&ciphertext, version, false)).unwrap();
+        let output = d.join(format!("opened-{version}.sac"));
+        let keys = std::slice::from_ref(&key);
+        let result = privacy::open_file(name, &output, keys, PrivacyLimits::default());
+        assert_eq!(result.is_ok(), output.exists());
+        result.map(|()| fs::read(output).unwrap())
+    };
+    assert_eq!(open(2).unwrap(), original);
+    let error = open(1).unwrap_err();
+    assert!(matches!(error, Error::Unsupported(_)), "{error}");
+    assert!(error.to_string().contains("version 1"), "{error}");
+    assert!(matches!(open(3), Err(Error::Corrupt(_))));
+}
+
+#[test]
+fn classic_and_malformed_keys_are_refused_without_being_repeated() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    inner(&d.join("inner.sac"));
+    let (recipient, key) = identity(d, "key");
+    let wrap = |recipient: &str, output: &str| {
+        privacy::wrap_file(
+            d.join("inner.sac"),
+            d.join(output),
+            &[recipient.to_owned()],
+            PrivacyLimits::default(),
+        )
+    };
+    wrap(&recipient, "private.sac").unwrap();
+    let classic = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p";
+    let error = wrap(classic, "classic.sac").unwrap_err();
+    assert!(matches!(error, Error::Unsupported(_)), "{error}");
+    assert!(error.to_string().contains("privacy-keygen"), "{error}");
+    let truncated = &recipient[..recipient.len() - 1];
+    for text in [
+        "",
+        "age1",
+        truncated,
+        "age1yubikey1qdata",
+        "ssh-ed25519 AAAA",
+    ] {
+        let error = wrap(text, "bad.sac").unwrap_err();
+        assert!(matches!(error, Error::Corrupt(_)), "{text}: {error}");
+    }
+    let long = "age1pq1".to_owned() + &"q".repeat(5000);
+    assert!(matches!(wrap(&long, "bad.sac"), Err(Error::Limit(_))));
+
+    let secret = "QQPQGQ5ZSXN8";
+    let identity = d.join("bad-identity");
+    let open = |line: String| {
+        fs::write(&identity, line).unwrap();
+        privacy::open_file(
+            d.join("private.sac"),
+            d.join("opened.sac"),
+            std::slice::from_ref(&identity),
+            PrivacyLimits::default(),
+        )
+        .unwrap_err()
+    };
+    let error = open(format!("# old key\nAGE-SECRET-KEY-1{secret}\n"));
+    assert!(matches!(error, Error::Unsupported(_)), "{error}");
+    assert!(!error.to_string().contains(secret), "{error}");
+    let error = open(format!("AGE-SECRET-KEY-PQ-1{secret}\n"));
+    assert!(matches!(error, Error::Corrupt(_)), "{error}");
+    assert!(!error.to_string().contains(secret), "{error}");
+    for name in ["classic.sac", "bad.sac", "opened.sac"] {
+        assert!(!d.join(name).exists(), "{name}");
+    }
+    drop(key);
+}
+
+/// Post-quantum recipients make large headers. A wrapper that this program
+/// writes must also open under the same limits.
+#[test]
+fn every_permitted_recipient_can_open_the_wrapper() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let original = inner(&d.join("inner.sac"));
+    let (recipient, key) = identity(d, "key");
+    let keys = std::slice::from_ref(&key);
+    let wrap = |count: usize, limits: &PrivacyLimits| {
+        // Every occurrence gets its own stanza, whether or not keys repeat.
+        let recipients = vec![recipient.clone(); count];
+        let output = d.join(format!("{count}.sac"));
+        let result = privacy::wrap_file(d.join("inner.sac"), &output, &recipients, limits.clone());
+        assert_eq!(result.is_ok(), output.exists());
+        result.map(|()| output)
+    };
+    let limits = PrivacyLimits::default();
+    let small = PrivacyLimits {
+        max_age_header_bytes: 4 << 10,
+        ..PrivacyLimits::default()
+    };
+    for (count, limits) in [(limits.max_keys, &limits), (2, &small)] {
+        let output = d.join(format!("opened-{count}.sac"));
+        privacy::open_file(wrap(count, limits).unwrap(), &output, keys, limits.clone()).unwrap();
+        assert_eq!(fs::read(output).unwrap(), original);
+    }
+    assert!(matches!(
+        wrap(3, &small),
+        Err(Error::Limit("age header bytes"))
+    ));
+}
+
+#[test]
+fn created_identities_are_private_new_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let original = inner(&d.join("inner.sac"));
+    let key = d.join("created.key");
+    let recipient = privacy::create_identity(&key).unwrap();
+    assert!(recipient.starts_with("age1pq1"));
+    let text = fs::read_to_string(&key).unwrap();
+    assert!(text.starts_with(&format!("# public key: {recipient}\nAGE-SECRET-KEY-PQ-1")));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            fs::metadata(&key).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    assert!(privacy::create_identity(&key).is_err());
+    assert_eq!(fs::read_to_string(&key).unwrap(), text);
+    let limits = PrivacyLimits::default;
+    privacy::wrap_file(d.join("inner.sac"), d.join("w.sac"), &[recipient], limits()).unwrap();
+    privacy::open_file(d.join("w.sac"), d.join("o.sac"), &[key], limits()).unwrap();
+    assert_eq!(fs::read(d.join("o.sac")).unwrap(), original);
+}
+
 #[test]
 fn production_cli_pack_wrap_open_verify_and_read() {
     use std::process::Command;
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
-    let (recipient, key) = identity(d, "external.key");
+    let key = d.join("external.key");
     fs::write(d.join("notes.txt"), b"portable saved note").unwrap();
     let cli = std::env::var_os("SAC_TEST_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_sac").into());
     let run = |args: Vec<std::ffi::OsString>| {
@@ -317,6 +458,12 @@ fn production_cli_pack_wrap_open_verify_and_read() {
         d.join("notes.txt").into(),
         d.join("inner.sac").into(),
     ]);
+    let created = run(vec!["privacy-keygen".into(), key.clone().into()]);
+    let created: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
+    let recipient = created["recipient"].as_str().unwrap().to_owned();
+    let secret = fs::read_to_string(&key).unwrap();
+    let secret = secret.lines().last().unwrap();
+    assert!(!created.to_string().contains(secret));
     run(vec![
         "privacy-wrap".into(),
         d.join("inner.sac").into(),
@@ -355,7 +502,7 @@ fn outer_unreachable_plaintext_is_rejected() {
     let (recipient, key) = identity(d, "key");
     let mut store = MemoryStore::sealed();
     let ciphertext = age::encrypt(
-        &recipient.parse::<age::x25519::Recipient>().unwrap(),
+        &recipient.parse::<age::pq::Recipient>().unwrap(),
         b"badinner",
     )
     .unwrap();
@@ -372,7 +519,7 @@ fn outer_unreachable_plaintext_is_rejected() {
         vec![Feature {
             scope: None,
             id: "sac.privacy.age".into(),
-            version: 1,
+            version: 2,
             required: false,
         }],
     )

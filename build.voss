@@ -104,7 +104,16 @@ output = build {
         commands {
             run "cargo" { arguments ["+nightly", "fuzz", "build", "--dev"] }
         }
-        inputs = ["Cargo.toml", "Cargo.lock", "src", "fuzz"]
+        inputs = ["Cargo.toml", "Cargo.lock", "src", "registry", "fuzz"]
+    }
+
+    // Fails on published vulnerabilities. Needs network access for the database.
+    task "audit" {
+        cache = false
+        commands {
+            run "cargo" { arguments ["audit"] }
+        }
+        inputs = ["Cargo.lock"]
     }
 
     task "package" {
@@ -191,9 +200,15 @@ output = build {
         targets = ["msrv"]
     })
     include_product build_targets_stage(BuildTargetsStage {
+        id = "ci-audit"
+        description = "Reject dependencies with published vulnerabilities"
+        depends_on = ["ci-rust"]
+        targets = ["audit"]
+    })
+    include_product build_targets_stage(BuildTargetsStage {
         id = "build-release"
         description = "Build BinaryContract-verified release sac and sac-registry binaries via build.voss"
-        depends_on = ["ci-matrix"]
+        depends_on = ["ci-matrix", "ci-audit"]
         targets = ["sac", "sac-registry"]
         profile = "release"
     })
@@ -230,8 +245,8 @@ output = build {
     })
     include_product pipeline_def(PipelineDef {
         name = "release"
-        description = "End-to-end SAC release pipeline: CI -> verified release binaries -> SHA256SUMS bundle -> GitHub Release"
-        stages = ["ci-rust", "ci-matrix", "build-release", "bundle-release", "publish-github"]
+        description = "End-to-end SAC release pipeline: CI -> dependency audit -> verified release binaries -> SHA256SUMS bundle -> GitHub Release"
+        stages = ["ci-rust", "ci-matrix", "ci-audit", "build-release", "bundle-release", "publish-github"]
     })
 
     default ["sac"]

@@ -2,6 +2,44 @@
 
 ## Unreleased — 0.2.0 prerelease
 
+- Add the optional [SAC Registry](registry/README.md) companion, `sac registry`.
+  It publishes sealed archives under exact names to a local directory, an HTTP
+  service or an OCI registry, and shares storage between versions.
+  - Archives are stored in content-defined chunks with position-independent
+    locators, instead of one file per frame. A publication needs a constant
+    number of device flushes. The frame limit is 10,000,000, up from 100,000.
+    `upgrade` converts a registry in the earlier format.
+  - Publishers sign releases with Ed25519 keys (`keygen`, `publish --key`). A
+    registry can give names to keys (`publishers`), and readers can require keys
+    without trusting the registry (`--trust`, `--trust-key`).
+  - Add `read`, `delete`, `gc`, `verify` and catalog pages. Publishing an archive
+    again repairs damaged or missing storage.
+  - The server separates read and write tokens, supports public reading, and
+    reports health and structured errors. Stalled clients no longer block others.
+    Long validations continue in the background.
+  - The HTTP client transfers in parallel, retries, and resumes downloads.
+  - The OCI client exchanges and renews tokens, uses Docker logins, follows
+    storage redirects without credentials, and can use tags on any registry.
+
+- Add `NativeReader::validate_sealed`, which authenticates every frame of a sealed
+  archive on several threads, `ArchiveReader::verify_commit_namespace` for the
+  checks that it does not cover, and `attestation::sign_ed25519`.
+
+- Add `HttpSource::open_with_token` and `sac read URL --token-env NAME` for ranged
+  reads that need a bearer token. Add `sac --version`.
+
+- **Breaking:** `privacy-wrap` and `privacy-open` use only post-quantum age keys
+  (`age1pq1...`, ML-KEM-768 with X25519) and refuse classic X25519 keys. The
+  wrapper's feature version is now 2. The standard `age` tool still decrypts the
+  payload of a version 1 wrapper; see
+  [the privacy documentation](docs/privacy-age.md). Add `sac privacy-keygen` and
+  `privacy::create_identity`. The default age header limit is 128 KiB, and
+  wrapping refuses a header that opening would not accept.
+
+- Update dependencies with published advisories: serde_json, url, zstd, age and
+  ed25519-dalek. The bundled Zstandard library stays at 1.5.7, so sealed output
+  keeps the same bytes.
+
 - Add the optional `sac.indexed_table.v1` profile for immutable ordered
   integer-key tables with byte values. Sorted lookups read only selected
   radix branches and authenticate small value pages directly from borrowed

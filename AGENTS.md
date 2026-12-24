@@ -25,5 +25,6 @@ voss remote build --auto --keep --slot <slot> -- env RUST_TEST_THREADS=1 cargo t
 
 - Keep `unsafe_code = "deny"` across crate and registry, enforce finite bounds on every decoder/reader input, and keep verification outcomes distinct (integrity, profile, publisher trust, durability).
 - Wire-format changes must update `specs/`, regenerate `conformance/` (`tools/generate_conformance.py`), sync `tools/sac1_recover.py`, and update `CHANGELOG.md`.
+- Registry storage or protocol changes must update `registry/FORMAT.md`, change the format identifiers, and keep an upgrade path for stored registries.
 - Keep `build.voss` in idiomatic Voss 1.0 (unqualified names) and validate with `voss build --plan --json`, `voss build pipeline list`, and `voss lock audit`.
 - Work in `main` (no ad-hoc branches/worktrees), never run destructive git commands, and commit only when asked.

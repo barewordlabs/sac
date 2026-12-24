@@ -13,6 +13,9 @@ libfuzzer-sys = "0.4"
 [dependencies.sac]
 path = ".."
 
+[dependencies.sac-registry]
+path = "../registry"
+
 # Isolate from the parent package: an empty workspace table makes this its own
 # workspace root, so the project's `cargo build` / `cargo test` on stable never
 # pulls in this nightly-only crate.
@@ -28,6 +31,13 @@ bench = false
 [[bin]]
 name = "write_sac1"
 path = "fuzz_targets/write_sac1.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "registry_layout"
+path = "fuzz_targets/registry_layout.rs"
 test = false
 doc = false
 bench = false

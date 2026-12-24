@@ -39,9 +39,9 @@ http = ["dep:reqwest"]
 privacy-age = ["native", "dep:age"]
 
 [dependencies]
-age                   = { version = "0.12.1", default-features = false, optional = true }
+age                   = { version = "0.13", default-features = false, optional = true }
 blake3                = "1.8.5"
-ed25519-dalek         = { version = "2", optional = true }
+ed25519-dalek         = { version = "3", optional = true }
 hex                   = "0.4"
 lz4_flex              = { version = "0.12", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 sha2                  = "0.11"
@@ -49,7 +49,9 @@ serde                 = { version = "1", features = ["derive"], optional = true 
 serde_json            = { version = "1", features = ["preserve_order"] }
 thiserror             = "2"
 unicode-normalization = "0.1"
-zstd                  = { version = "0.13", optional = true }
+# Cargo.lock holds zstd-sys at a patched release that still bundles zstd 1.5.7.
+# A newer library can change compressed bytes, and with them archive digests.
+zstd                  = { version = "0.13.4", optional = true }
 
 ruzstd                = "0.9.1"
 reqwest               = { version = "0.13", default-features = false, features = ["blocking", "rustls"], optional = true }

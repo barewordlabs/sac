@@ -162,7 +162,7 @@ stores. It supports arbitrary binary keys up to 2,047 bytes. See the [usage exam
 | --- | --- | --- |
 | `native` | Yes | Durable local stores, confined extraction and the `sac` command-line tool. Includes `compression`. |
 | `trust` | Yes | Ed25519 COSE signature verification under a policy that the caller supplies. |
-| `privacy-age` | Yes | [age encryption](docs/privacy-age.md) of a complete sealed archive. Includes `native`. |
+| `privacy-age` | Yes | Post-quantum [age encryption](docs/privacy-age.md) of a complete sealed archive. Includes `native`. |
 | `compression` | No | Zstandard encoding and accelerated native decoding. |
 | `http` | No | Bounded HTTP range reads and `sac read URL`. |
 | `serde` | No | Serialization of object hashes and references. |
@@ -175,8 +175,9 @@ compressed frames with a bounded pure-Rust Zstandard decoder.
 ### Artifact registry
 
 The optional [SAC Registry](registry/README.md), available through `sac registry`,
-publishes sealed archives by exact release name. It shares frame bodies across
-archives and supports filesystem storage, HTTP ranges, and OCI distribution.
+publishes sealed archives by exact release name. Versions share storage. A
+registry can be a local directory, an HTTP service with byte ranges, or a
+repository in an OCI registry.
 
 ### Recovery records
 
@@ -262,7 +263,7 @@ A limit error means that the check is incomplete. Read the
 | [CLI guide](docs/sac1-cli.md) | Each `sac` command, its limits and its diagnostics. |
 | [Rust API notes](docs/api-notes.md) | Buffering, caches, borrowed reads and compaction. |
 | [Same-file maintenance](docs/same-file-maintenance.md) | In-place compaction, online reclamation and the reader contract. |
-| [Privacy](docs/privacy-age.md) | age encryption of a sealed archive. |
+| [Privacy](docs/privacy-age.md) | Post-quantum age encryption of a sealed archive. |
 | [Independent recovery](tools/SAC1_RECOVERY.md) | The Python reader, extractor and salvage tool. |
 | [Conformance vectors](conformance/README.md) | The byte fixtures that the Rust and Python readers share. |
 | [Qualification](tools/SAC1_QUALIFICATION.md) | The size, I/O, memory and compaction workloads. |

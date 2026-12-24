@@ -68,6 +68,34 @@ fn registry_dispatches_arguments_to_the_companion() {
 }
 
 #[test]
+fn version_and_remote_read_options_are_explicit() {
+    let version = run(&["--version".as_ref()]);
+    let expected = concat!("sac ", env!("CARGO_PKG_VERSION"), "\n");
+    assert_eq!(version.stdout, expected.as_bytes());
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("input.txt");
+    let archive = directory.path().join("input.sac");
+    fs::write(&source, b"content").unwrap();
+    pack(&source, &archive);
+    for (command_name, arguments) in [
+        ("read", &["input.txt", "--token-env", "SAC_TEST_TOKEN"][..]),
+        ("read", &["input.txt", "--token-env"]),
+        ("verify", &["--token-env", "SAC_TEST_TOKEN"]),
+    ] {
+        let output = command()
+            .arg(command_name)
+            .arg(&archive)
+            .args(arguments)
+            .env("SAC_TEST_TOKEN", "secret")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}");
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains("--token-env") && !error.contains("secret"));
+    }
+}
+
+#[test]
 fn inspect_reports_discovery_and_explicit_owner_validation() {
     use sac::cbor::{self, Value};
     use sac::resources::{self, Limits, Profile};

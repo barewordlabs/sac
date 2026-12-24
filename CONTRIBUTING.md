@@ -61,6 +61,7 @@ checks to a remote SSH build host with automatic local fallback, use
 | `msrv` | Build with the minimum supported Rust version. |
 | `fuzz-build` | Build of the fuzz targets. Needs a nightly toolchain and `cargo-fuzz`. |
 | `package` | Build and file list of the crate package. |
+| `audit` | Dependencies with published advisories. Needs `cargo-audit` and network access. |
 | `python` | The independent Python reader and the conformance vectors. |
 
 If a required tool is missing, the job fails. The standalone runner prints

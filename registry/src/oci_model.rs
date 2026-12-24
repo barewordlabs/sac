@@ -13,15 +13,11 @@ pub(crate) struct OciDescriptor {
 }
 
 impl OciDescriptor {
-    pub(crate) fn new(
-        media_type: impl Into<String>,
-        digest: impl Into<String>,
-        size: usize,
-    ) -> Self {
+    pub(crate) fn new(media_type: impl Into<String>, digest: impl Into<String>, size: u64) -> Self {
         Self {
             media_type: media_type.into(),
             digest: digest.into(),
-            size: size as u64,
+            size,
             annotations: std::collections::BTreeMap::new(),
         }
     }

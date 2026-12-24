@@ -8,6 +8,6 @@ build_language {
 
 foreign_lock "Cargo.lock" {
     ecosystem = "cargo"
-    sha256 = "2e665eb3d43819687e78da6ac5c9fa41387b7afae48770c9fa97f38c3988561a"
-    entries = 331
+    sha256 = "224c5bd4490f1b80b1536ee6cb7ae3d25127ad78269c46b07733829e332f91b3"
+    entries = 322
 }

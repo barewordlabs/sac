@@ -225,6 +225,9 @@ Build HTTP reading with `cargo build --release --features http --bin sac`:
 sac read https://example.test/archive.sac images/program.bin --offset 262130 --length 65536 --http-statistics > range.bin
 ```
 
+`--token-env NAME` sends the bearer token in that environment variable. The URL
+must use HTTPS or a loopback host. `sac` never reads a token without this option.
+
 HTTP input uses one HEAD to pin a strong ETag and representation length, then
 conditional exact byte ranges. Redirects, encoded representations, changed or
 ambiguous pin headers, ignored ranges and full-download fallbacks reject. An
@@ -353,5 +356,6 @@ core packing preserves a live map without interpreting it.
 
 `sac registry` runs the optional registry companion. Install it from the SAC
 checkout with `cargo install --locked --path registry`. Run `sac registry --help`
-for filesystem, HTTP, and OCI commands. See the [registry guide](../registry/README.md)
-for profile discovery, exact downloads, and server setup.
+for filesystem, HTTP, OCI and maintenance commands. See the
+[registry guide](../registry/README.md) for access control and server setup, and
+the [format](../registry/FORMAT.md) for storage and protocol details.

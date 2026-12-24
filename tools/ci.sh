@@ -27,7 +27,7 @@ PYTHON="${PYTHON:-python3}"
 # again in that time gets a Busy error. The time is long on a loaded computer.
 RUST_TEST_THREADS="${RUST_TEST_THREADS:-1}"
 export RUST_TEST_THREADS
-ALL_JOBS="rust core-only features msrv fuzz-build package python"
+ALL_JOBS="rust core-only features msrv fuzz-build package python audit"
 FEATURES="trust compression native http privacy-age serde"
 LOGS="target/ci"
 
@@ -39,6 +39,7 @@ describe() {
         msrv) echo "build with the minimum supported Rust version" ;;
         fuzz-build) echo "build the fuzz targets (nightly, cargo-fuzz)" ;;
         package) echo "build and list the crate package" ;;
+        audit) echo "dependencies with published advisories (cargo-audit, network)" ;;
         python) echo "independent Python reader and conformance vectors" ;;
         *) return 1 ;;
     esac
@@ -102,6 +103,15 @@ job_fuzz_build() {
 job_package() {
     step $CARGO package --all-features --allow-dirty &&
         step $CARGO package --list --all-features --allow-dirty
+}
+
+job_audit() {
+    if ! cargo audit --version >/dev/null 2>&1; then
+        echo "cargo-audit is not installed. Install it with:"
+        echo "  cargo install cargo-audit --locked"
+        return 1
+    fi
+    step cargo audit
 }
 
 job_python() {

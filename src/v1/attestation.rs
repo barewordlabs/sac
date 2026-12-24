@@ -58,6 +58,53 @@ impl Attestation {
     }
 }
 
+/// The Ed25519 public key that belongs to a secret key.
+#[cfg(feature = "trust")]
+pub fn public_key_ed25519(secret: &[u8; 32]) -> [u8; 32] {
+    ed25519_dalek::SigningKey::from_bytes(secret)
+        .verifying_key()
+        .to_bytes()
+}
+
+/// Sign a snapshot for one purpose, and return the envelope that
+/// `parse_cose_sign1` reads. The protected key ID is the 32-byte public key.
+/// Ed25519 is deterministic, so equal inputs give equal bytes.
+#[cfg(feature = "trust")]
+pub fn sign_ed25519(secret: &[u8; 32], purpose: &str, snapshot: ObjectHash) -> Result<Vec<u8>> {
+    use ed25519_dalek::Signer as _;
+    let entry = |key, value| cbor::MapEntry {
+        key_bytes: cbor::encode(&key),
+        key,
+        value,
+    };
+    let signing = ed25519_dalek::SigningKey::from_bytes(secret);
+    let key_id = signing.verifying_key().to_bytes().to_vec();
+    let protected = Value::Map(vec![
+        entry(Value::Uint(1), Value::NInt(18)),
+        entry(Value::Uint(4), Value::Bytes(key_id)),
+    ]);
+    let subject = Value::Array(vec![
+        Value::Text("sac.snapshot.v1".into()),
+        Value::Text(purpose.into()),
+        Value::Bytes(snapshot.0.to_vec()),
+    ]);
+    let envelope = |signature: [u8; 64]| {
+        let mut encoded = vec![0xd2];
+        encoded.extend(cbor::encode(&Value::Array(vec![
+            Value::Bytes(cbor::encode(&protected)),
+            Value::Map(vec![]),
+            Value::Bytes(cbor::encode(&subject)),
+            Value::Bytes(signature.to_vec()),
+        ])));
+        encoded
+    };
+    // Parsing applies every bound of the recipe to what is about to be signed.
+    let unsigned = parse_cose_sign1(&envelope([0; 64]))?;
+    Ok(envelope(
+        signing.sign(&unsigned.signature_input()).to_bytes(),
+    ))
+}
+
 fn bad(message: &str) -> Error {
     Error::Corrupt(format!("attestation: {message}"))
 }

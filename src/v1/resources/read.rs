@@ -718,6 +718,10 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveReader<'a, S> {
     }
     pub fn verify_commit(&self, commit: ObjectRef) -> Result<VerificationReport> {
         let mut budget = Budget::new(self.limits.clone());
+        self.check_commit(commit, &mut budget)?;
+        self.verify_from(commit, budget)
+    }
+    fn check_commit(&self, commit: ObjectRef, budget: &mut Budget) -> Result<()> {
         let object = budget.get(self.store, commit)?;
         if object.kind != 1 || object.version != 1 {
             return Err(corrupt("expected Commit schema 1"));
@@ -727,7 +731,18 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveReader<'a, S> {
         if fields.len() != 3 || child(&object, &fields[0])?.hash != self.snapshot.hash {
             return Err(corrupt("Commit does not select this snapshot"));
         }
-        self.verify_from(commit, budget)
+        Ok(())
+    }
+    /// Verify that a commit selects this snapshot, and the geometry of its
+    /// directories, files and profile declarations.
+    ///
+    /// This is the part of `verify_commit` that `NativeReader::validate_sealed`
+    /// does not cover. It authenticates only the objects that it reads, so the
+    /// report alone claims no verified content.
+    pub fn verify_commit_namespace(&self, commit: ObjectRef) -> Result<VerificationReport> {
+        let mut budget = Budget::new(self.limits.clone());
+        self.check_commit(commit, &mut budget)?;
+        self.verify_namespace(&mut budget)
     }
     fn verify_from(&self, root: ObjectRef, mut budget: Budget) -> Result<VerificationReport> {
         let mut report = self.verify_namespace(&mut budget)?;

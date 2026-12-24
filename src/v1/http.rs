@@ -173,6 +173,12 @@ fn decimal(value: Option<&header::HeaderValue>) -> Result<u64> {
 }
 impl HttpSource {
     pub fn open(url: &str, limits: HttpLimits) -> Result<Self> {
+        Self::open_with_token(url, limits, None)
+    }
+    /// Like `open`, and send a bearer token with every request. The token goes
+    /// only to this URL's origin, because the client follows no redirects.
+    /// Sending one requires HTTPS or a loopback host.
+    pub fn open_with_token(url: &str, limits: HttpLimits, token: Option<&str>) -> Result<Self> {
         if limits.max_range_bytes == 0 || limits.request_timeout.is_zero() {
             return Err(Error::Limit("HTTP source policy"));
         }
@@ -180,7 +186,30 @@ impl HttpSource {
         if !matches!(url.scheme(), "http" | "https") || url.fragment().is_some() {
             return Err(Error::Unsupported("HTTP source scheme or fragment".into()));
         }
+        let mut headers = header::HeaderMap::new();
+        if let Some(token) = token {
+            let loopback = url.host_str().is_some_and(|host| {
+                host == "localhost"
+                    || host
+                        .trim_matches(['[', ']'])
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|address| address.is_loopback())
+            });
+            if url.scheme() != "https" && !loopback {
+                return Err(Error::Unsupported(
+                    "sending a bearer token requires HTTPS or a loopback host".into(),
+                ));
+            }
+            if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+                return Err(Error::Unsupported("invalid bearer token".into()));
+            }
+            let mut value = header::HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|_| Error::Unsupported("invalid bearer token".into()))?;
+            value.set_sensitive(true);
+            headers.insert(header::AUTHORIZATION, value);
+        }
         let client = Client::builder()
+            .default_headers(headers)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(limits.request_timeout)
             .no_gzip()

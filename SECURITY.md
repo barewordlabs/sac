@@ -34,14 +34,44 @@ destination. Native
 writable publication and confined extraction currently require a Unix host.
 
 Optional signature verification uses caller-supplied trust policy. age privacy
-requires external identities. Neither content hashes nor included signatures
-alone establish publisher authorization, freshness or application correctness.
+requires external post-quantum identities and refuses classic X25519 keys.
+Neither content hashes nor included signatures alone establish publisher authorization, freshness or application correctness.
 Unsafe Rust is denied throughout the crate except the small audited native
 syscall adapter for effective UID and hole punching. Its synchronous calls do
 not expose pointers to callers. Native compression and cryptographic dependencies
 retain their own implementation boundaries. Same-file maintenance requires the
 cooperating reader and persistent journal contract in
 [the maintenance documentation](docs/same-file-maintenance.md).
+
+## Registry
+
+The [SAC Registry](registry/README.md) validates a complete archive before a
+release names it, and checks the digest of every stored part before it returns
+any of its bytes. A release name never changes its meaning, also after deletion.
+
+Release signatures establish the publisher. They cover the complete release
+record, so neither a registry nor anyone who can write to it can move a signature
+to another name, version or archive. Readers check signatures against their own
+keys and do not depend on the registry for that. A trust policy fails closed: a
+missing policy file, a name without a rule and a false signature are all errors.
+A registry with a publisher policy applies it to every publication. Without one,
+a write token permits publication under any name.
+
+Signatures do not prevent a registry from withholding releases or from serving an
+older version that was asked for by name. Revoking a key stops new publications
+and is up to each reader's own policy for existing ones. Signing keys are files
+that only their owner can read. They have no passphrase.
+
+A service without tokens listens on loopback only and refuses requests for other
+host names, which stops web pages that rebind their name. Tokens are compared in
+constant time and never logged. Use a TLS reverse proxy for other machines.
+Clients send credentials to the configured origin only. The HTTP client follows
+no redirects. The OCI client follows them over HTTPS and removes credentials when
+the origin changes. It reads the Docker configuration entry of the one host that
+it contacts.
+
+The registry directory is private to its operator. Anyone who can write to it can
+withdraw releases, but cannot change bytes without failing their digest.
 
 ## Verification
 

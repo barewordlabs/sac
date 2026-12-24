@@ -1,0 +1,112 @@
+//! Entry points for `fuzz/fuzz_targets/registry_layout.rs`.
+use crate::{
+    Artifact, Error, Result,
+    archive::sections,
+    layout::{Blob, BlobSource, Chunk, FORMAT, Layout, Plan, split},
+};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
+#[derive(Default)]
+struct Memory(HashMap<String, Vec<u8>>);
+
+impl BlobSource for Memory {
+    fn chunk(&self, blob: &Blob) -> Result<Vec<u8>> {
+        self.0.get(&blob.sha256).cloned().ok_or(Error::Missing(1))
+    }
+    fn links(&self, blob: &Blob) -> Result<Arc<Vec<u8>>> {
+        self.chunk(blob).map(Arc::new)
+    }
+}
+
+fn artifact(sha256: String, bytes: u64) -> Artifact {
+    Artifact {
+        sha256,
+        bytes,
+        snapshot_id: "0".repeat(64),
+        commit_id: "0".repeat(64),
+        profiles: vec![],
+        annotations: Default::default(),
+    }
+}
+
+fn restore(plan: &Plan, memory: &Memory) -> Result<Vec<u8>> {
+    let mut archive = Vec::new();
+    for (section, start) in sections(plan) {
+        assert_eq!(start, archive.len() as u64);
+        archive.extend(plan.restore(section, memory)?);
+    }
+    assert_eq!(archive.len() as u64, plan.len());
+    Ok(archive)
+}
+
+/// Every archive that splits must be restored exactly.
+pub fn split_archive(data: &[u8]) {
+    let blobs = Mutex::new(HashMap::new());
+    let Ok(parts) = split(data, data.len() as u64, |_, blob, bytes| {
+        let mut blobs = blobs.lock().expect("no thread panics");
+        blobs.insert(blob.sha256.clone(), bytes.to_vec());
+        Ok(())
+    }) else {
+        return;
+    };
+    let memory = Memory(blobs.into_inner().expect("no thread panics"));
+    let artifact = artifact(parts.sha256.clone(), parts.bytes);
+    let plan = Plan::new(parts.into_layout(artifact), u64::MAX).expect("a valid layout");
+    assert!(restore(&plan, &memory).expect("restorable blobs") == data);
+}
+
+/// Hostile chunks and links with consistent digests must fail cleanly.
+pub fn restore_layout(data: &[u8]) {
+    let Some((counts, mut rest)) = data.split_at_checked(16) else {
+        return;
+    };
+    let mut memory = Memory::default();
+    let mut take = |length: usize| {
+        let (head, tail) = rest.split_at(length.min(rest.len()));
+        rest = tail;
+        let blob = Blob {
+            sha256: crate::sha256(head),
+            bytes: head.len() as u64,
+        };
+        memory.0.insert(blob.sha256.clone(), head.to_vec());
+        blob
+    };
+    let mut chunks = Vec::new();
+    let mut entries = 0;
+    for pair in counts.chunks_exact(2).take(6) {
+        let blob = take(8 * (usize::from(pair[0]) + 1));
+        let links = u64::from(pair[1] % 16);
+        entries += links;
+        chunks.push(Chunk {
+            sha256: blob.sha256,
+            bytes: blob.bytes,
+            links,
+        });
+    }
+    let links = take(12 * entries as usize);
+    let bytes = 128 + 160 + chunks.iter().map(|chunk| chunk.bytes).sum::<u64>();
+    let layout = Layout {
+        format: FORMAT.into(),
+        artifact: artifact("0".repeat(64), bytes),
+        chunks,
+        links: if links.bytes == 0 {
+            vec![]
+        } else {
+            vec![links]
+        },
+        trailer: "0".repeat(320),
+    };
+    if let Ok(plan) = Plan::new(layout, u64::MAX) {
+        let _ = restore(&plan, &memory);
+    }
+}
+
+/// Records from disk and from the network.
+pub fn parse_records(data: &[u8]) {
+    let _ = serde_json::from_slice::<Layout>(data).map(|layout| Plan::new(layout, u64::MAX));
+    let _ = serde_json::from_slice::<crate::Release>(data).map(|release| release.validate());
+    let _ = serde_json::from_slice::<crate::Page>(data);
+}

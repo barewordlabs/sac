@@ -19,7 +19,7 @@ description: >-
 | `dev` | `dev-fmt` -> `dev-build` -> `dev-test` | Fast inner-loop fmt, dev binaries, and workspace lib tests. |
 | `ci` | `ci-rust` -> `ci-matrix` | Full Rust CI: fmt, clippy, workspace tests, core-only, 6-feature matrix, and `cargo package`. |
 | `ci-full` | `ci-rust` -> `ci-matrix`, `ci-python`, `ci-msrv` | Complete local CI including independent Python conformance reader and MSRV check. |
-| `release` | `ci-rust` -> `ci-matrix` -> `build-release` -> `bundle-release` -> `publish-github` | Release binaries, `SHA256SUMS` + manifest bundle, and secret-redacted GitHub Release upload (`GH_TOKEN`). |
+| `release` | `ci-rust` -> `ci-matrix`, `ci-audit` -> `build-release` -> `bundle-release` -> `publish-github` | Release binaries, `SHA256SUMS` + manifest bundle, and secret-redacted GitHub Release upload (`GH_TOKEN`). |
 
 ## Supervised dev service (`voss build dev`)
 
@@ -27,7 +27,7 @@ description: >-
 
 ## Targets (`voss build`)
 
-`sac` *(default, with `BinaryContract`)*, `sac-dev`, `sac-registry` *(with `BinaryContract`)*, `sac-registry-dev`, `dev-bins`, `rust`, `core-only`, `feature-{trust,compression,native,http,privacy-age,serde}`, `features`, `msrv`, `fuzz-build`, `package`, `python`, `ci`.
+`sac` *(default, with `BinaryContract`)*, `sac-dev`, `sac-registry` *(with `BinaryContract`)*, `sac-registry-dev`, `dev-bins`, `rust`, `core-only`, `feature-{trust,compression,native,http,privacy-age,serde}`, `features`, `msrv`, `fuzz-build`, `package`, `python`, `audit`, `ci`.
 
 ## Common commands
 

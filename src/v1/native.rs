@@ -15,6 +15,7 @@ mod leases;
 #[cfg(unix)]
 mod maintenance;
 mod memtable;
+mod parallel;
 #[cfg(unix)]
 mod platform;
 mod spill;

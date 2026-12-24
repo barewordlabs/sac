@@ -1,18 +1,26 @@
 [package]
 name = "sac-registry"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.90"
 license = "Apache-2.0"
 description = "Content-addressed registry for sealed SAC1 artifacts"
 repository = "https://github.com/barewordlabs/sac"
+readme = "README.md"
+# The crates.io package named `sac` is an unrelated project. Publishing this
+# package there would build it against that one.
+publish = false
 
 [dependencies]
-sac = { path = "..", version = "0.2", default-features = false, features = ["native"] }
-axum = "0.8"
+sac = { path = "..", version = "0.2", default-features = false, features = ["native", "http", "trust"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "query", "tokio"] }
 clap = { version = "4.5", features = ["derive", "env"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+getrandom = "0.4"
 hex = "0.4"
 http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "server", "server-graceful", "service", "tokio"] }
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -20,11 +28,15 @@ sha2 = "0.11"
 subtle = "2"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "net", "io-util", "sync", "time"] }
-tokio-util = { version = "0.7", features = ["io", "io-util"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+rustix = { version = "1.1.4", features = ["fs"] }
 
 [lints.rust]
 unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 
 [dev-dependencies]
-sac = { path = "..", default-features = false, features = ["native", "http"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "query", "tokio"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }

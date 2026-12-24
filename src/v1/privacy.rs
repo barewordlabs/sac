@@ -1,7 +1,8 @@
 //! Standard age encryption of a complete sealed SAC1 stream.
 //!
-//! Keys remain external. This API accepts native X25519 age recipients and
-//! unencrypted native identity files only; no plugins, passwords or subprocesses.
+//! Keys remain external. This API accepts native hybrid post-quantum age
+//! recipients (ML-KEM-768 with X25519) and unencrypted native identity files
+//! only; no classic X25519 keys, plugins, passwords or subprocesses.
 //! One wrapper is opened per call, and nested wrappers are deliberately rejected.
 use super::{
     cbor::{self, Value},
@@ -17,6 +18,10 @@ use std::{
 };
 
 const CAPABILITY: &str = "sac.privacy.age";
+/// Version 1 wrappers used classic X25519 recipients.
+const VERSION: u32 = 2;
+/// A native post-quantum recipient has 1,959 characters.
+const MAX_RECIPIENT_CHARS: usize = 4096;
 const PAYLOAD: &[u8] = b"payload.age";
 
 #[derive(Clone, Debug)]
@@ -27,6 +32,7 @@ pub struct PrivacyLimits {
     /// Aggregate private staging bytes, including ciphertext and archive output.
     pub max_temp_bytes: u64,
     pub max_key_bytes: u64,
+    /// A post-quantum recipient adds about 1,560 bytes to the header.
     pub max_age_header_bytes: u64,
     pub max_keys: usize,
     /// Zero disables opening/wrapping; this API supports exactly one level.
@@ -40,7 +46,7 @@ impl Default for PrivacyLimits {
             max_output_bytes: 64 << 30,
             max_temp_bytes: 192 << 30,
             max_key_bytes: 1 << 20,
-            max_age_header_bytes: 64 << 10,
+            max_age_header_bytes: 128 << 10,
             max_keys: 64,
             max_nesting: 1,
         }
@@ -241,12 +247,20 @@ fn sealed(file: &File, work: &Work<'_>, wrapper: bool) -> Result<NativeReader> {
     let object = source.get(snapshot)?;
     if wrapper {
         let f = fields(&object)?;
-        let expected = Value::Array(vec![Value::Array(vec![
-            Value::Null,
-            Value::Text(CAPABILITY.into()),
-            Value::Uint(1),
-            Value::Bool(false),
-        ])]);
+        let declares = |version| {
+            Value::Array(vec![Value::Array(vec![
+                Value::Null,
+                Value::Text(CAPABILITY.into()),
+                Value::Uint(version),
+                Value::Bool(false),
+            ])])
+        };
+        if f.get(2) == Some(&declares(1)) {
+            return Err(Error::Unsupported(
+                "privacy wrapper version 1 uses X25519 keys; decrypt its payload.age with the age tool".into(),
+            ));
+        }
+        let expected = declares(VERSION.into());
         if cf[1] != Value::Null
             || f.len() != 3
             || f[1] != Value::Array(vec![])
@@ -324,6 +338,40 @@ fn install(temp: tempfile::NamedTempFile, destination: &Path, work: &Work<'_>) -
     .sync_all()?;
     Ok(())
 }
+/// Explain a key that did not parse. The message never repeats the key.
+fn key_error(key: &str, prefix: &str, message: &str) -> Error {
+    // Bech32 data never holds a `1`. Other key types name themselves between
+    // this prefix and a second `1`, as in `age1pq1`.
+    let data = key.strip_prefix(prefix).unwrap_or_default();
+    if !data.is_empty() && !data.contains('1') {
+        return Error::Unsupported(
+            "X25519 age keys are not supported; create a post-quantum key with privacy-keygen"
+                .into(),
+        );
+    }
+    corrupt(message)
+}
+
+/// Create a post-quantum identity in a new file and return its recipient. Only
+/// the owner can read the file. It has the format of `age-keygen -pq`.
+pub fn create_identity(path: impl AsRef<Path>) -> Result<String> {
+    use age::secrecy::ExposeSecret as _;
+    let identity = age::pq::Identity::generate();
+    let recipient = identity.to_public().to_string();
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    writeln!(
+        file,
+        "# public key: {recipient}\n{}",
+        identity.to_string().expose_secret()
+    )?;
+    file.sync_all()?;
+    Ok(recipient)
+}
+
 /// Encrypt a fully admitted sealed archive to explicit native age recipients.
 /// Existing destinations are never replaced. All private staging uses mode0600.
 pub fn wrap_file(
@@ -340,11 +388,11 @@ pub fn wrap_file(
     let keys = recipients
         .iter()
         .map(|r| {
-            if r.len() > 256 {
+            if r.len() > MAX_RECIPIENT_CHARS {
                 return Err(Error::Limit("privacy recipient length"));
             }
-            r.parse::<age::x25519::Recipient>()
-                .map_err(|_| corrupt("invalid native age recipient"))
+            r.parse::<age::pq::Recipient>()
+                .map_err(|_| key_error(r, "age1", "invalid native age recipient"))
         })
         .collect::<Result<Vec<_>>>()?;
     let work = Work {
@@ -357,6 +405,7 @@ pub fn wrap_file(
     let mut ciphertext = temporary(&parent)?;
     let encryptor = age::Encryptor::with_recipients(keys.iter().map(|k| k as &dyn age::Recipient))
         .map_err(|_| corrupt("age recipient set rejected"))?;
+    let staged = work.temp.get();
     let mut writer = encryptor
         .wrap_output(output(
             ciphertext.as_file_mut(),
@@ -364,6 +413,10 @@ pub fn wrap_file(
             limits.max_output_bytes,
         ))
         .map_err(|_| corrupt("age encryption initialization failed"))?;
+    // The header is complete here. Never write one that opening would refuse.
+    if work.temp.get() - staged > limits.max_age_header_bytes {
+        return Err(Error::Limit("age header bytes"));
+    }
     plaintext.seek(SeekFrom::Start(0))?;
     io::copy(&mut plaintext, &mut writer)?;
     writer
@@ -410,7 +463,7 @@ pub fn wrap_file(
             vec![Feature {
                 scope: None,
                 id: CAPABILITY.into(),
-                version: 1,
+                version: VERSION,
                 required: false,
             }],
         )?;
@@ -468,10 +521,9 @@ pub fn open_file(
             if keys.len() >= limits.max_keys {
                 return Err(Error::Limit("privacy identity count"));
             }
-            keys.push(
-                line.parse::<age::x25519::Identity>()
-                    .map_err(|_| corrupt("invalid native age identity file"))?,
-            );
+            keys.push(line.parse::<age::pq::Identity>().map_err(|_| {
+                key_error(line, "AGE-SECRET-KEY-1", "invalid native age identity file")
+            })?);
         }
         work.check()?;
     }

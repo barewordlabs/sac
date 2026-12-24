@@ -302,3 +302,27 @@ fn caller_key_verification_authenticates_the_exact_cose_signature_input() {
             .unwrap()
     );
 }
+
+#[cfg(feature = "trust")]
+#[test]
+fn signing_creates_the_envelope_that_verification_accepts() {
+    use sac::v1::attestation::{public_key_ed25519, sign_ed25519};
+    let secret = [9; 32];
+    let public = public_key_ed25519(&secret);
+    let snapshot = ObjectHash([7; 32]);
+    let signed = sign_ed25519(&secret, "release", snapshot).unwrap();
+    assert_eq!(signed, sign_ed25519(&secret, "release", snapshot).unwrap());
+    let parsed = parse_cose_sign1(&signed).unwrap();
+    assert_eq!(parsed.purpose(), "release");
+    assert_eq!(parsed.snapshot(), snapshot);
+    assert_eq!(parsed.key_id(), Some(public.as_slice()));
+    assert!(parsed.verify_ed25519(&public).unwrap());
+    assert!(
+        !parsed
+            .verify_ed25519(&public_key_ed25519(&[8; 32]))
+            .unwrap()
+    );
+    for purpose in ["", &"x".repeat(257)] {
+        assert!(sign_ed25519(&secret, purpose, snapshot).is_err());
+    }
+}
