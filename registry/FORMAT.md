@@ -17,14 +17,20 @@ archive of `length` bytes, the target `T` is 128 KiB. It doubles for each
 doubling of `length` above 512 MiB, up to 2 MiB. For each frame, in order:
 
 1. If the frame has at least `T/2` bytes, or would make the current chunk longer
-   than `8T`, end the current chunk before the frame.
+   than `2T`, end the current chunk before the frame.
 2. Add the frame to the current chunk.
 3. End the chunk if the frame has at least `T/2` bytes. Also end it if the chunk
-   has at least `T/4` bytes and `w * T < span * 2^32`. Here `w` is the first
-   32-bit word of the frame's object ID, and `span` is the frame's length.
+   has at least `T/2` bytes and `w * T < k * span * 2^32`. Here `w` is the first
+   32-bit word of the frame's object ID, and `span` is the frame's length. `k` is
+   1/8 while the chunk has fewer than `T` bytes, and 8 after that.
 
-The object ID is a BLAKE3 hash, so rule 3 ends a chunk after `T` bytes on
-average, at places that an edit elsewhere does not move.
+The object ID is a BLAKE3 hash, so rule 3 ends a chunk after about `T` bytes, at
+places that an edit elsewhere does not move. Chunks of similar size make an edit
+cheap, because an edit lands in a large chunk more often than in a small one.
+
+Writers follow this rule so that versions share chunks. A reader accepts every
+layout that restores the archive. A registry that receives other chunks validates
+them, and stores the archive in its own.
 
 ### Locators
 
@@ -150,10 +156,13 @@ Files in `staging` have no owner while no writer holds the lock.
 | Request | Result |
 | --- | --- |
 | `GET /healthz` | 200 when the store is readable. Needs no token. |
+| `GET /metrics` | Request counts and latencies in the Prometheus text format. Needs a token if the service has one. |
 | `GET /v1/releases` | `{"releases": [...], "next": "..."}`. Parameters: `profile`, `version`, `tag`, `prefix`, `after`, `limit`. |
 | `GET /v1/releases/NAMESPACE/NAME/VERSION` | One release. 410 if it was deleted. |
 | `POST /v1/blobs/missing` | Takes an array of `{"sha256", "bytes"}` and returns the subset to send. |
+| `GET /v1/blobs/SHA256` | One blob. |
 | `PUT /v1/blobs/SHA256` | Stores one blob. 201. |
+| `GET /v1/layouts/SHA256` | The layout of the archive with this digest. |
 | `PUT /v1/releases/NAMESPACE/NAME/VERSION` | Publishes. Requires `If-None-Match: *`. 201. |
 | `GET`, `HEAD /v1/archives/SHA256` | The exact archive, with `ETag: "sha256:DIGEST"`, one byte range, `If-Match`, `If-None-Match` and `If-Range`. |
 
@@ -212,4 +221,9 @@ in order, each digest once:
 The annotations `org.opencontainers.image.title` and
 `org.opencontainers.image.version` hold `namespace/name` and the version. The tag
 is `sac-release-` and the SHA-256 digest of `SAC registry release v1`, a zero
-byte and the reference. The client uploads the manifest last.
+byte and the reference. The client uploads the manifest last, with
+`If-None-Match: *` if the tag is new, and reads it again to see whose manifest the
+registry kept.
+
+A catalog comes from the tags with this prefix. The annotations give the order,
+and a tag that does not match its annotations is not a release.

@@ -1,4 +1,4 @@
-//! Entry points for `fuzz/fuzz_targets/registry_layout.rs`.
+//! Entry points for the registry targets in `fuzz/fuzz_targets`.
 use crate::{
     Artifact, Error, Result,
     archive::sections,
@@ -109,4 +109,39 @@ pub fn parse_records(data: &[u8]) {
     let _ = serde_json::from_slice::<Layout>(data).map(|layout| Plan::new(layout, u64::MAX));
     let _ = serde_json::from_slice::<crate::Release>(data).map(|release| release.validate());
     let _ = serde_json::from_slice::<crate::Page>(data);
+}
+
+/// Text that people type, and headers that servers and clients send.
+pub fn parse_protocol(data: &[u8]) {
+    let Ok(text) = std::str::from_utf8(data) else {
+        return;
+    };
+    if let Ok(reference) = text.parse::<crate::Reference>() {
+        assert_eq!(reference.to_string(), text);
+    }
+    if let Ok(scope) = text.parse::<crate::trust::Scope>() {
+        assert_eq!(scope.to_string(), text);
+    }
+    if let Ok(key) = text.parse::<crate::trust::PublicKey>() {
+        assert_eq!(key.to_string(), text);
+    }
+    let _ = text.parse::<crate::Locator>();
+    crate::server::fuzz_headers(text);
+    crate::oci::fuzz_headers(text);
+}
+
+/// A policy and a release that both come from somewhere else. A signature that
+/// nobody made must never be accepted.
+pub fn check_trust(data: &[u8]) {
+    let split = data.iter().position(|byte| *byte == 0).unwrap_or(0);
+    let (policy, release) = data.split_at(split);
+    let release = release.strip_prefix(&[0]).unwrap_or(release);
+    let Ok(release) = serde_json::from_slice::<crate::Release>(release) else {
+        return;
+    };
+    let signers = release.signers();
+    assert!(signers.is_err() || release.signatures.is_empty());
+    if let Ok(policy) = serde_json::from_slice::<crate::trust::Policy>(policy) {
+        assert!(!matches!(policy.check(&release), Ok(Some(_))));
+    }
 }

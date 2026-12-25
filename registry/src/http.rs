@@ -2,42 +2,45 @@
 use crate::{
     Error, MAX_LAYOUT_BYTES, MAX_LIST_BYTES, MAX_RECORD_BYTES, Page, Query, Reference, Release,
     Result,
-    archive::{Check, admit},
-    layout::{Blob, Kind, Layout, Plan},
+    backend::{Archive, Backend, Load, Settings, WINDOW},
+    check_digest,
+    layout::{Blob, Layout, Plan},
+    progress::Step,
     store::Download,
-    transfer::{backoff, copy_bounded, parallel},
-    trust::{Policy, SigningKey},
+    transfer::{CONNECTIONS, backoff, copy_bounded, parallel},
 };
+use axum::body::Bytes;
 use reqwest::{
     Method, StatusCode, Url,
     blocking::{self, RequestBuilder, Response},
     header,
 };
-use sac::v1::{
-    PositionalStore,
-    http::{HttpLimits, HttpSource},
-};
+use sac::v1::http::{HttpLimits, HttpSource, ReadAhead};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
-    fs::File,
+    collections::HashSet,
     io::{Read, Write as _},
     net::IpAddr,
     path::Path,
-    sync::Mutex,
     thread::sleep,
-    time::Duration,
+    time::{Duration, Instant},
 };
+use zeroize::Zeroizing;
 
 pub(crate) const PUBLICATION_MEDIA: &str = "application/vnd.sac.registry.publication.v2+json";
 /// Attempts for one request, and consecutive attempts without progress for a
 /// download.
 const ATTEMPTS: u32 = 5;
-/// Requests that one transfer keeps in flight.
-pub(crate) const CONNECTIONS: usize = 8;
 /// Longest wait for any response. A server answers a long publication within
 /// 20 seconds and asks the client to come back.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Maximum polling attempts and elapsed time while awaiting `202 Accepted`
+/// completion of a remote publication.
+const FINISH_POLLS: u32 = 300;
+const FINISH_TIMEOUT: Duration = Duration::from_secs(600);
+/// Minimum bytes an interrupted download attempt must advance to reset the
+/// consecutive-stalled counter (prevents 1-byte-per-request trickle loops).
+const MIN_RESUME_PROGRESS_BYTES: u64 = 4096;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -93,7 +96,7 @@ pub(crate) fn client() -> Result<blocking::Client> {
 pub(crate) struct Transport {
     pub endpoint: Url,
     client: blocking::Client,
-    token: Option<String>,
+    token: Option<Zeroizing<String>>,
 }
 
 impl Transport {
@@ -118,7 +121,7 @@ impl Transport {
         Ok(Self {
             endpoint,
             client: client()?,
-            token: token.map(str::to_owned),
+            token: token.map(|t| Zeroizing::new(t.to_owned())),
         })
     }
 
@@ -134,7 +137,7 @@ impl Transport {
             .request(method, url)
             .header(header::ACCEPT_ENCODING, "identity");
         match &self.token {
-            Some(token) => request.bearer_auth(token),
+            Some(token) => request.bearer_auth(token.as_str()),
             None => request,
         }
     }
@@ -178,16 +181,36 @@ fn retry_after(response: &Response) -> Option<Duration> {
     Some(Duration::from_secs(seconds.min(30)))
 }
 
-/// Describe a network error without the URL, which can hold credentials.
+/// Describe a network error with its host and its first cause. The rest of the
+/// URL can hold credentials.
 pub(crate) fn network(error: reqwest::Error) -> Error {
-    let error = error.without_url();
-    let mut message = error.to_string();
-    let mut source = std::error::Error::source(&error);
-    while let Some(cause) = source {
-        message = format!("{message}: {cause}");
-        source = cause.source();
+    let host = error
+        .url()
+        .and_then(|url| {
+            let host = url.host_str()?;
+            Some(match url.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host.to_owned(),
+            })
+        })
+        .unwrap_or_else(|| "the registry".into());
+    let problem = if error.is_connect() {
+        format!("cannot connect to {host}")
+    } else if error.is_timeout() {
+        return Error::Transport(format!("{host} did not answer in time"));
+    } else {
+        format!("the connection to {host} failed")
+    };
+    let mut cause: &dyn std::error::Error = &error;
+    while let Some(source) = cause.source() {
+        cause = source;
     }
-    Error::Transport(message)
+    // An error without a cause describes itself, together with its URL.
+    Error::Transport(if std::error::Error::source(&error).is_some() {
+        format!("{problem}: {cause}")
+    } else {
+        problem
+    })
 }
 
 pub(crate) fn response_bytes(response: Response, maximum: u64) -> Result<Vec<u8>> {
@@ -234,27 +257,27 @@ fn require(response: Response, status: StatusCode, operation: &str) -> Result<Re
     }
 }
 
-/// A registry service. With a trust policy, it returns only releases that a
-/// trusted publisher signed, whatever the service claims.
+/// The HTTP service client for a registry. Use it through a
+/// [`Connection`](crate::Connection).
 pub struct Client {
     transport: Transport,
-    trust: Option<Policy>,
+    settings: Settings,
 }
 
 impl Client {
+    /// Use the service at `endpoint`, with an optional bearer token. The token
+    /// goes to this address only. Nothing is sent yet.
     pub fn new(endpoint: &str, token: Option<&str>) -> Result<Self> {
         Ok(Self {
             transport: Transport::new(endpoint, token)?,
-            trust: None,
+            settings: Settings::default(),
         })
     }
 
+    /// Replace the limits and the observer.
     #[must_use]
-    pub fn with_trust(self, policy: Option<Policy>) -> Self {
-        Self {
-            trust: policy,
-            ..self
-        }
+    pub fn with_settings(self, settings: Settings) -> Self {
+        Self { settings, ..self }
     }
 
     fn release_url(&self, reference: &Reference) -> Result<Url> {
@@ -267,155 +290,31 @@ impl Client {
             .url(&format!("v1/releases/{namespace}/{name}/{version}"))
     }
 
-    pub fn resolve(&self, reference: &Reference) -> Result<Release> {
-        let release = self.record(reference)?;
-        match &self.trust {
-            Some(policy) => policy.check(&release).map(|_| ())?,
-            None => release.signers().map(|_| ())?,
-        }
-        Ok(release)
+    fn archive_url(&self, release: &Release) -> Result<Url> {
+        check_digest(&release.artifact.sha256)?;
+        self.transport
+            .url(&format!("v1/archives/{}", release.artifact.sha256))
     }
 
-    /// What the service has under this name, before any trust decision.
-    fn record(&self, reference: &Reference) -> Result<Release> {
-        let url = self.release_url(reference)?;
+    /// Get one document of at most `maximum` bytes.
+    fn get(&self, url: &Url, maximum: u64, operation: &str) -> Result<Vec<u8>> {
         let response = send(|| Ok(self.transport.request(Method::GET, url.clone())))?;
-        decode_release(
-            require(response, StatusCode::OK, "resolve release")?,
-            reference,
-        )
+        response_bytes(require(response, StatusCode::OK, operation)?, maximum)
     }
 
-    /// One page of the remote catalog.
-    pub fn list(&self, query: &Query) -> Result<Page> {
-        query.validate()?;
-        let mut url = self.transport.url("v1/releases")?;
-        {
-            let mut pairs = url.query_pairs_mut();
-            for (name, value) in [
-                ("profile", query.profile.clone()),
-                ("version", query.version.map(|value| value.to_string())),
-                ("tag", query.tag.clone()),
-                ("prefix", query.prefix.clone()),
-                ("after", query.after.clone()),
-                ("limit", query.limit.map(|value| value.to_string())),
-            ] {
-                if let Some(value) = value {
-                    pairs.append_pair(name, &value);
-                }
-            }
-        }
-        let response = send(|| Ok(self.transport.request(Method::GET, url.clone())))?;
-        let mut page: Page = serde_json::from_slice(&response_bytes(
-            require(response, StatusCode::OK, "list releases")?,
-            MAX_LIST_BYTES,
-        )?)?;
-        for release in &page.releases {
-            release.validate()?;
-            if !release.matches(query) {
-                return Err(Error::Integrity("catalog filter"));
-            }
-        }
-        if let Some(policy) = &self.trust {
-            policy.filter(&mut page)?;
-        }
-        Ok(page)
+    fn finish(&self, url: &Url, publication: &[u8]) -> Result<Release> {
+        self.finish_bounded(url, publication, FINISH_POLLS, FINISH_TIMEOUT)
     }
 
-    /// Publish the sealed archive at `path`. Only blobs that the registry
-    /// lacks are sent. The registry validates the complete archive.
-    pub fn publish(
+    fn finish_bounded(
         &self,
-        reference: &Reference,
-        profile: Option<&str>,
-        path: impl AsRef<Path>,
-        maximum: u64,
+        url: &Url,
+        publication: &[u8],
+        max_polls: u32,
+        max_elapsed: Duration,
     ) -> Result<Release> {
-        self.publish_signed(reference, profile, path, maximum, &[])
-    }
-
-    /// Publish, and sign the release record with these keys. Publishing the
-    /// same archive again with other keys adds their signatures.
-    pub fn publish_signed(
-        &self,
-        reference: &Reference,
-        profile: Option<&str>,
-        path: impl AsRef<Path>,
-        maximum: u64,
-        keys: &[SigningKey],
-    ) -> Result<Release> {
-        let path = path.as_ref();
-        // Chunks can be read again from the archive. Link segments are small.
-        let links = Mutex::new(HashMap::new());
-        let layout = admit(
-            || Ok(File::open(path)?),
-            maximum,
-            Check::Outline,
-            |kind, blob, data| {
-                if kind == Kind::Links {
-                    links
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .insert(blob.sha256.clone(), data.to_vec());
-                }
-                Ok(())
-            },
-        )?;
-        let links = links
-            .into_inner()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut release = Release {
-            reference: reference.to_string(),
-            artifact: layout.artifact.clone(),
-            profile: profile.map(str::to_owned),
-            signatures: Vec::new(),
-        };
-        // The record is derived from the archive here, so a signature never
-        // vouches for anything that only the service claims.
-        let signatures = keys
-            .iter()
-            .map(|key| key.sign(&release))
-            .collect::<Result<Vec<_>>>()?;
-        release.add_signatures(&signatures)?;
-        release.validate()?;
-        match self.record(reference) {
-            // Publishing the same archive again repairs damaged storage.
-            Ok(existing) if existing.same_content(&release) => (),
-            Ok(existing) => return Err(existing.conflict(&release)),
-            Err(Error::NotFound(_) | Error::Deleted(_)) => (),
-            Err(error) => return Err(error),
-        }
-        let plan = Plan::new(layout, maximum)?;
-        let url = self.release_url(reference)?;
-        let publication = serde_json::to_vec(&Publication {
-            release: release.clone(),
-            layout: plan.layout.clone(),
-        })?;
-        for _ in 0..3 {
-            self.send_missing(&plan, path, &links)?;
-            match self.finish(&url, &publication, reference) {
-                // Collection or damage removed a blob after the inventory.
-                Err(Error::Missing(_)) => continue,
-                Ok(published) => {
-                    let complete = release
-                        .signatures
-                        .iter()
-                        .all(|row| published.signatures.contains(row));
-                    if !published.same_content(&release) || !complete {
-                        return Err(Error::Integrity("published release binding"));
-                    }
-                    published.signers()?;
-                    return Ok(published);
-                }
-                result => return result,
-            }
-        }
-        Err(Error::Transport(
-            "the registry keeps losing uploaded blobs".into(),
-        ))
-    }
-
-    fn finish(&self, url: &Url, publication: &[u8], reference: &Reference) -> Result<Release> {
+        let started = Instant::now();
+        let mut polls = 0u32;
         loop {
             let response = send(|| {
                 Ok(self
@@ -426,22 +325,27 @@ impl Client {
                     .body(publication.to_vec()))
             })?;
             if response.status() != StatusCode::ACCEPTED {
-                return decode_release(
-                    require(response, StatusCode::CREATED, "publish release")?,
-                    reference,
-                );
+                let response = require(response, StatusCode::CREATED, "publish release")?;
+                let record = response_bytes(response, MAX_RECORD_BYTES)?;
+                let release: Release = serde_json::from_slice(&record)?;
+                release.validate()?;
+                return Ok(release);
             }
-            sleep(retry_after(&response).unwrap_or(Duration::from_secs(1)));
+            polls += 1;
+            let delay = retry_after(&response).unwrap_or(Duration::from_secs(1));
+            if polls >= max_polls || started.elapsed().saturating_add(delay) >= max_elapsed {
+                return Err(Error::Transport(
+                    "the registry did not finish publication in time".into(),
+                ));
+            }
+            sleep(delay);
         }
     }
 
-    fn send_missing(
-        &self,
-        plan: &Plan,
-        path: &Path,
-        links: &HashMap<String, Vec<u8>>,
-    ) -> Result<()> {
-        let inventory = serde_json::to_vec(&plan.layout.unique_blobs())?;
+    fn send_missing(&self, layout: &Layout, load: Load<'_>) -> Result<()> {
+        let layout_blobs = layout.blobs();
+        let expected: HashSet<Blob> = layout_blobs.iter().cloned().collect();
+        let inventory = serde_json::to_vec(&layout_blobs)?;
         let url = self.transport.url("v1/blobs/missing")?;
         let response = send(|| {
             Ok(self
@@ -450,25 +354,28 @@ impl Client {
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(inventory.clone()))
         })?;
-        let missing: Vec<Blob> = serde_json::from_slice(&response_bytes(
+        let raw_missing: Vec<Blob> = serde_json::from_slice(&response_bytes(
             require(response, StatusCode::OK, "compare blob inventory")?,
             MAX_LAYOUT_BYTES,
         )?)?;
-        let positions: HashMap<_, _> = plan
-            .layout
-            .chunks
-            .iter()
-            .enumerate()
-            .map(|(index, chunk)| (chunk.sha256.as_str(), index))
-            .collect();
+        let mut seen = HashSet::with_capacity(raw_missing.len().min(expected.len()));
+        let mut missing = Vec::with_capacity(raw_missing.len().min(expected.len()));
+        for blob in raw_missing {
+            blob.validate()?;
+            if !expected.contains(&blob) {
+                return Err(Error::Integrity("blob inventory response"));
+            }
+            if seen.insert(blob.clone()) {
+                missing.push(blob);
+            }
+        }
+        let observer = &self.settings.observer;
+        if !missing.is_empty() {
+            let total = missing.iter().map(|blob| blob.bytes).sum();
+            observer.start(Step::Sending, Some(total));
+        }
         parallel(&missing, CONNECTIONS, |blob| {
-            let data = match (links.get(&blob.sha256), positions.get(&*blob.sha256)) {
-                (Some(data), _) => data.clone(),
-                (None, Some(index)) => plan.chunk_from_archive(*index, &File::open(path)?)?,
-                (None, None) => return Err(Error::Integrity("blob inventory response")),
-            };
-            blob.check(&data)
-                .map_err(|_| Error::Integrity("the archive changed during publication"))?;
+            let data = Bytes::from(load(blob)?);
             let url = self.transport.url(&format!("v1/blobs/{}", blob.sha256))?;
             let response = send(|| {
                 Ok(self
@@ -477,50 +384,10 @@ impl Client {
                     .header(header::CONTENT_TYPE, "application/octet-stream")
                     .body(data.clone()))
             })?;
-            require(response, StatusCode::CREATED, "send blob").map(|_| ())
+            require(response, StatusCode::CREATED, "send blob")?;
+            observer.advance(blob.bytes);
+            Ok(())
         })
-    }
-
-    /// Download and verify a release at a new path. An interrupted transfer
-    /// continues where it stopped.
-    pub fn fetch(
-        &self,
-        reference: &Reference,
-        output: &Path,
-        maximum: u64,
-        expected_digest: Option<&str>,
-    ) -> Result<Release> {
-        let release = self.resolve(reference)?;
-        if release.artifact.bytes > maximum {
-            return Err(Error::Limit("artifact length"));
-        }
-        if expected_digest.is_some_and(|digest| digest != release.artifact.sha256) {
-            return Err(Error::Integrity("release digest pin"));
-        }
-        let url = self.archive_url(&release)?;
-        let etag = format!("\"sha256:{}\"", release.artifact.sha256);
-        let mut download = Download::new(output)?;
-        let mut idle_attempts = 0;
-        while download.length() < release.artifact.bytes {
-            let start = download.length();
-            let result = self.continue_download(&url, &etag, &release, &mut download);
-            if download.length() > start {
-                idle_attempts = 0;
-            }
-            match result {
-                Ok(()) => (),
-                Err(error @ (Error::Io(_) | Error::Transport(_))) => {
-                    idle_attempts += 1;
-                    if idle_attempts == ATTEMPTS {
-                        return Err(error);
-                    }
-                    sleep(backoff(idle_attempts - 1));
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        download.finish(&release)?;
-        Ok(release)
     }
 
     fn continue_download(
@@ -542,10 +409,14 @@ impl Client {
                 request.header(header::RANGE, format!("bytes={start}-"))
             })
         })?;
+        let observer = &self.settings.observer;
         match response.status() {
             StatusCode::OK if start == 0 => (),
             // The server or a proxy ignored the range.
-            StatusCode::OK => download.restart()?,
+            StatusCode::OK => {
+                download.restart()?;
+                observer.start(Step::Receiving, Some(release.artifact.bytes));
+            }
             StatusCode::PARTIAL_CONTENT
                 if response
                     .headers()
@@ -561,7 +432,10 @@ impl Client {
             match response.read(&mut buffer) {
                 Ok(0) if download.length() == release.artifact.bytes => return Ok(()),
                 Ok(0) => return Err(Error::Transport("the archive transfer ended early".into())),
-                Ok(count) => download.write_all(&buffer[..count])?,
+                Ok(count) => {
+                    download.write_all(&buffer[..count])?;
+                    observer.advance(count as u64);
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
                     return Err(Error::Integrity("download digest or length"));
                 }
@@ -569,29 +443,412 @@ impl Client {
             }
         }
     }
+}
 
-    pub(crate) fn archive_url(&self, release: &Release) -> Result<Url> {
-        self.transport
-            .url(&format!("v1/archives/{}", release.artifact.sha256))
+impl Backend for Client {
+    fn settings(&self) -> &Settings {
+        &self.settings
     }
 
-    /// Open a release for reading single resources over byte ranges. The
-    /// archive must hold the snapshot and commit that the release names.
-    pub fn open(&self, release: &Release) -> Result<PositionalStore<HttpSource>> {
+    fn resolve(&self, reference: &Reference) -> Result<Release> {
+        let url = self.release_url(reference)?;
+        let record = self.get(&url, MAX_RECORD_BYTES, "resolve release")?;
+        let release: Release = serde_json::from_slice(&record)?;
+        if release.validate()? != *reference {
+            return Err(Error::Integrity("release name binding"));
+        }
+        Ok(release)
+    }
+
+    fn list(&self, query: &Query) -> Result<Page> {
+        let mut url = self.transport.url("v1/releases")?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            for (name, value) in [
+                ("profile", query.profile.clone()),
+                ("version", query.version.map(|value| value.to_string())),
+                ("tag", query.tag.clone()),
+                ("prefix", query.prefix.clone()),
+                ("after", query.after.clone()),
+                ("limit", query.limit.map(|value| value.to_string())),
+            ] {
+                if let Some(value) = value {
+                    pairs.append_pair(name, &value);
+                }
+            }
+        }
+        let page: Page =
+            serde_json::from_slice(&self.get(&url, MAX_LIST_BYTES, "list releases")?)?;
+        for release in &page.releases {
+            release.validate()?;
+        }
+        Ok(page)
+    }
+
+    fn layout(&self, release: &Release) -> Result<Layout> {
+        let digest = &release.artifact.sha256;
+        check_digest(digest)?;
+        let url = self.transport.url(&format!("v1/layouts/{digest}"))?;
+        let layout: Layout =
+            serde_json::from_slice(&self.get(&url, MAX_LAYOUT_BYTES, "get layout")?)?;
+        if layout.artifact != release.artifact {
+            return Err(Error::Integrity("release and layout binding"));
+        }
+        Plan::new(layout.clone(), self.settings.maximum)?;
+        Ok(layout)
+    }
+
+    fn blob(&self, blob: &Blob) -> Result<Vec<u8>> {
+        blob.validate()?;
+        let url = self.transport.url(&format!("v1/blobs/{}", blob.sha256))?;
+        self.get(&url, blob.bytes, "get blob")
+    }
+
+    /// Only blobs that the service lacks are sent. It validates the complete
+    /// archive.
+    fn publish_layout(
+        &self,
+        release: &Release,
+        layout: &Layout,
+        load: Load<'_>,
+    ) -> Result<Release> {
+        let reference: Reference = release.reference.parse()?;
+        match self.resolve(&reference) {
+            // Publishing the same archive again repairs damaged storage.
+            Ok(existing) if existing.same_content(release) => (),
+            Ok(existing) => return Err(existing.conflict(release)),
+            Err(Error::NotFound(_) | Error::Deleted(_)) => (),
+            Err(error) => return Err(error),
+        }
+        let url = self.release_url(&reference)?;
+        let publication = serde_json::to_vec(&Publication {
+            release: release.clone(),
+            layout: layout.clone(),
+        })?;
+        for _ in 0..3 {
+            self.send_missing(layout, load)?;
+            self.settings.observer.start(Step::Waiting, None);
+            match self.finish(&url, &publication) {
+                // Collection or damage removed a blob after the inventory.
+                Err(Error::Missing(_)) => (),
+                result => return result,
+            }
+        }
+        Err(Error::Transport(
+            "the registry keeps losing uploaded blobs".into(),
+        ))
+    }
+
+    /// An interrupted transfer continues where it stopped.
+    fn fetch_release(&self, release: &Release, output: &Path) -> Result<()> {
+        release.validate()?;
         let url = self.archive_url(release)?;
-        let source = HttpSource::open_with_token(
-            url.as_str(),
-            HttpLimits::interactive(),
-            self.transport.token.as_deref(),
-        )?;
-        crate::archive::open_release(source, release)
+        let etag = format!("\"sha256:{}\"", release.artifact.sha256);
+        let mut download = Download::new(output)?;
+        let length = release.artifact.bytes;
+        let observer = &self.settings.observer;
+        observer.start(Step::Receiving, Some(length));
+        let max_segments = 64u64.saturating_add(length / (1 << 20)).min(100_000);
+        let mut idle_attempts = 0;
+        let mut segments = 0u64;
+        while download.length() < length {
+            segments += 1;
+            if segments > max_segments {
+                return Err(Error::Transport(
+                    "too many interrupted responses while fetching archive".into(),
+                ));
+            }
+            let start = download.length();
+            let result = self.continue_download(&url, &etag, release, &mut download);
+            let advanced = download.length().saturating_sub(start);
+            if advanced >= MIN_RESUME_PROGRESS_BYTES {
+                idle_attempts = 0;
+            }
+            match result {
+                Ok(()) => (),
+                Err(error @ Error::Transport(_)) => {
+                    idle_attempts += 1;
+                    if idle_attempts == ATTEMPTS {
+                        return Err(error);
+                    }
+                    sleep(backoff(idle_attempts - 1));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        download.finish(release)
+    }
+
+    fn open_archive(&self, release: &Release) -> Result<Archive<'_>> {
+        let url = self.archive_url(release)?;
+        let token = self.transport.token.as_deref().map(String::as_str);
+        let limits = HttpLimits::interactive();
+        let source = HttpSource::open_with_token(url.as_str(), limits, token)?;
+        Archive::new(ReadAhead::new(source, WINDOW)?)
     }
 }
 
-fn decode_release(response: Response, reference: &Reference) -> Result<Release> {
-    let release: Release = serde_json::from_slice(&response_bytes(response, MAX_RECORD_BYTES)?)?;
-    if release.validate()? != *reference {
-        return Err(Error::Integrity("release binding"));
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Artifact, fixture::Archive, layout::split_to};
+    use std::{
+        io::{BufRead, BufReader},
+        net::TcpListener,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        thread,
+    };
+
+    /// Spawn a minimal single-shot-per-connection HTTP server for adversarial
+    /// protocol testing (endless 202, duplicate/hostile missing lists, bad JSON,
+    /// and 1-byte trickle disconnects).
+    fn mock_server(
+        handler: impl Fn(&str, usize) -> Vec<u8> + Send + Sync + 'static,
+        max_requests: usize,
+    ) -> (String, Arc<AtomicUsize>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = count.clone();
+        let join = thread::spawn(move || {
+            for idx in 0..max_requests {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut content_length = 0usize;
+                loop {
+                    let mut hdr = String::new();
+                    if reader.read_line(&mut hdr).unwrap_or(0) == 0 || hdr == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = hdr.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_length > 0 {
+                    let mut body = vec![0u8; content_length];
+                    let _ = reader.read_exact(&mut body);
+                }
+                counter.fetch_add(1, Ordering::Relaxed);
+                let reply = handler(line.trim(), idx);
+                let _ = stream.write_all(&reply);
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}"), count, join)
     }
-    Ok(release)
+
+    #[test]
+    fn finish_bounded_stops_on_endless_202_accepted() {
+        let (endpoint, hits, join) = mock_server(
+            |_, _| {
+                b"HTTP/1.1 202 Accepted\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec()
+            },
+            3,
+        );
+        let client = Client::new(&endpoint, None).unwrap();
+        let url = client.transport.url("v1/releases/team/pkg/1").unwrap();
+        let err = client
+            .finish_bounded(&url, b"{}", 3, Duration::from_secs(30))
+            .unwrap_err();
+        assert!(matches!(err, Error::Transport(_)), "got {err:?}");
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
+        join.join().unwrap();
+    }
+
+    #[test]
+    fn send_missing_rejects_foreign_or_traversal_blobs_and_deduplicates_repeats() {
+        let archive = Archive::default().build();
+        let artifact = Artifact {
+            sha256: crate::sha256(&archive),
+            bytes: archive.len() as u64,
+            commit_id: "1".repeat(64),
+            snapshot_id: "2".repeat(64),
+            profiles: Vec::new(),
+            annotations: std::collections::BTreeMap::new(),
+        };
+        let store_blobs = std::sync::Mutex::new(std::collections::HashMap::new());
+        let split = split_to(&archive, archive.len() as u64, 64 << 10, |_, blob, data| {
+            store_blobs
+                .lock()
+                .unwrap()
+                .insert(blob.clone(), data.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        let store_blobs = store_blobs.into_inner().unwrap();
+        let layout = split.into_layout(artifact);
+        let valid_blob = layout.blobs()[0].clone();
+
+        // 1. Path-traversal sha256 in server response must fail closed before any PUT.
+        let bad_json = serde_json::to_vec(&vec![Blob {
+            sha256: "../../admin/reset".into(),
+            bytes: 10,
+        }])
+        .unwrap();
+        let (endpoint, hits, join) = mock_server(
+            move |_, _| {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bad_json.len()
+                )
+                .into_bytes()
+                .into_iter()
+                .chain(bad_json.iter().copied())
+                .collect()
+            },
+            1,
+        );
+        let client = Client::new(&endpoint, None).unwrap();
+        let load = |blob: &Blob| store_blobs.get(blob).cloned().ok_or(Error::Missing(1));
+        let err = client.send_missing(&layout, &load).unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "got {err:?}");
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        join.join().unwrap();
+
+        // 2. Valid-looking digest NOT in layout must fail with Integrity before any PUT.
+        let foreign_json = serde_json::to_vec(&vec![Blob {
+            sha256: "f".repeat(64),
+            bytes: 16,
+        }])
+        .unwrap();
+        let (endpoint, hits, join) = mock_server(
+            move |_, _| {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    foreign_json.len()
+                )
+                .into_bytes()
+                .into_iter()
+                .chain(foreign_json.iter().copied())
+                .collect()
+            },
+            1,
+        );
+        let client = Client::new(&endpoint, None).unwrap();
+        let err = client.send_missing(&layout, &load).unwrap_err();
+        assert!(matches!(err, Error::Integrity(_)), "got {err:?}");
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        join.join().unwrap();
+
+        // 3. 50 repeated copies of a valid layout blob must be deduplicated into 1 PUT.
+        let dup_json = serde_json::to_vec(&vec![valid_blob; 50]).unwrap();
+        let puts = Arc::new(AtomicUsize::new(0));
+        let puts_srv = puts.clone();
+        let (endpoint, hits, join) = mock_server(
+            move |req_line, _| {
+                if req_line.starts_with("POST ") {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        dup_json.len()
+                    )
+                    .into_bytes()
+                    .into_iter()
+                    .chain(dup_json.iter().copied())
+                    .collect()
+                } else {
+                    puts_srv.fetch_add(1, Ordering::Relaxed);
+                    b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_vec()
+                }
+            },
+            2,
+        );
+        let client = Client::new(&endpoint, None).unwrap();
+        client.send_missing(&layout, &load).unwrap();
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        assert_eq!(puts.load(Ordering::Relaxed), 1);
+        join.join().unwrap();
+    }
+
+    #[test]
+    fn resolve_rejects_unvalidated_remote_release_and_fetch_rejects_1byte_trickle() {
+        // 1. Malicious server returns a release whose artifact.sha256 is a traversal path.
+        let bad_release = serde_json::to_vec(&Release {
+            reference: "team/pkg@1".into(),
+            artifact: Artifact {
+                sha256: "../../etc/passwd".into(),
+                bytes: 100,
+                commit_id: "a".repeat(64),
+                snapshot_id: "b".repeat(64),
+                profiles: Vec::new(),
+                annotations: std::collections::BTreeMap::new(),
+            },
+            profile: None,
+            signatures: Vec::new(),
+        })
+        .unwrap();
+        let (endpoint, _, join) = mock_server(
+            move |_, _| {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bad_release.len()
+                )
+                .into_bytes()
+                .into_iter()
+                .chain(bad_release.iter().copied())
+                .collect()
+            },
+            1,
+        );
+        let client = Client::new(&endpoint, None).unwrap();
+        let reference: Reference = "team/pkg@1".parse().unwrap();
+        let err = client.resolve(&reference).unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "got {err:?}");
+        join.join().unwrap();
+
+        // 2. Hostile server drops every download after 1 byte; fetch_release must
+        // stop after ATTEMPTS instead of spinning for artifact.bytes requests.
+        let total = 100_000u64;
+        let (endpoint, hits, join) = mock_server(
+            move |_, idx| {
+                if idx == 0 {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\nX"
+                    )
+                    .into_bytes()
+                } else {
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {idx}-{}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\nX",
+                        total - 1,
+                        total - idx as u64
+                    )
+                    .into_bytes()
+                }
+            },
+            ATTEMPTS as usize,
+        );
+        let client = Client::new(&endpoint, None).unwrap();
+        let release = Release {
+            reference: "team/trickle@1".into(),
+            artifact: Artifact {
+                sha256: "a".repeat(64),
+                bytes: total,
+                commit_id: "b".repeat(64),
+                snapshot_id: "c".repeat(64),
+                profiles: Vec::new(),
+                annotations: std::collections::BTreeMap::new(),
+            },
+            profile: None,
+            signatures: Vec::new(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let err = client
+            .fetch_release(&release, &dir.path().join("out.sac"))
+            .unwrap_err();
+        assert!(matches!(err, Error::Transport(_)), "got {err:?}");
+        assert_eq!(hits.load(Ordering::Relaxed), ATTEMPTS as usize);
+        join.join().unwrap();
+    }
 }

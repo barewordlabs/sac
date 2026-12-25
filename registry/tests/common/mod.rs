@@ -4,7 +4,10 @@
 mod fixture;
 
 pub use fixture::{Archive, PROFILE, noise};
-use sac_registry::{DEFAULT_MAX_BYTES, Reference, Registry, server};
+use sac_registry::{
+    Backend, Connection, Credentials, DEFAULT_MAX_BYTES, Page, Query, Reference, Registry, Release,
+    Result, Settings, server,
+};
 use std::{future::Future, path::Path};
 use tokio::sync::oneshot;
 
@@ -28,6 +31,25 @@ pub fn large(edit: u64) -> Vec<u8> {
 
 pub fn create(path: &Path) -> Registry {
     Registry::create(path.join("registry"), DEFAULT_MAX_BYTES).unwrap()
+}
+
+/// Any registry by its address, with an optional token.
+pub fn connect(address: &str, token: Option<&str>) -> Connection {
+    connect_with(address, token, Settings::default())
+}
+
+pub fn connect_with(address: &str, token: Option<&str>, settings: Settings) -> Connection {
+    let credentials = token.map_or(Credentials::Anonymous, |token| {
+        Credentials::Token(token.into())
+    });
+    Connection::open(&address.parse().unwrap(), credentials, settings).unwrap()
+}
+
+/// Resolve and fetch, as one step.
+pub fn fetch(registry: &Connection, reference: &Reference, output: &Path) -> Result<Release> {
+    let release = registry.resolve(reference)?;
+    registry.fetch(&release, output)?;
+    Ok(release)
 }
 
 pub fn reference(version: &str) -> Reference {

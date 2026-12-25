@@ -3,7 +3,9 @@
 //! A signature covers the complete release record, so it cannot be moved to
 //! another name, version, archive or description. See `registry/FORMAT.md`.
 use crate::{
-    Annotation, Error, MAX_RECORD_BYTES, Page, Reference, Release, Result, store::read_json,
+    Annotation, Error, MAX_RECORD_BYTES, Page, Reference, Release, Result,
+    durable::{barrier, flush_directory},
+    store::read_json,
 };
 use sac::{
     ObjectHash,
@@ -18,6 +20,7 @@ use std::{
     path::Path,
     str::FromStr,
 };
+use zeroize::{Zeroize as _, Zeroizing};
 
 const STATEMENT: &str = "sac.registry.release/v1";
 const POLICY_FORMAT: &str = "sac.registry.trust/v1";
@@ -65,16 +68,25 @@ impl From<PublicKey> for String {
     }
 }
 
-/// A publisher's secret key. It has no `Debug` or `Display` form.
+/// A publisher's secret key. It has no `Debug` or `Display` form and zeroizes
+/// its key bytes on drop.
 pub struct SigningKey([u8; 32]);
 
+impl Drop for SigningKey {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 impl SigningKey {
+    /// Create a key from the operating system's random source.
     pub fn generate() -> Result<Self> {
         let mut secret = [0; 32];
         getrandom::fill(&mut secret).map_err(|error| io::Error::other(error.to_string()))?;
         Ok(Self(secret))
     }
 
+    /// The key that others use to check signatures. It is safe to share.
     pub fn public(&self) -> PublicKey {
         PublicKey(public_key_ed25519(&self.0))
     }
@@ -87,18 +99,22 @@ impl SigningKey {
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let mut file = options.open(path).map_err(|error| {
             if error.kind() == io::ErrorKind::AlreadyExists {
-                Error::Conflict(path.display().to_string())
+                crate::store::already_exists(path)
             } else {
                 error.into()
             }
         })?;
+        let encoded = Zeroizing::new(hex::encode(self.0));
         writeln!(
             file,
             "# SAC registry signing key. Anyone who can read this file can publish as you.\n# Public key: {}\n{SECRET_PREFIX}{}",
             self.public(),
-            hex::encode(self.0)
+            encoded.as_str()
         )?;
         file.sync_all()?;
+        let parent = crate::store::parent(path);
+        flush_directory(parent)?;
+        barrier(parent)?;
         Ok(())
     }
 
@@ -112,8 +128,8 @@ impl SigningKey {
                 "other users can access this signing key; run chmod 600 on it",
             ));
         }
-        let mut text = Vec::new();
-        crate::transfer::copy_bounded(file, &mut text, 4096)?;
+        let mut text = Zeroizing::new(Vec::new());
+        crate::transfer::copy_bounded(file, &mut *text, 4096)?;
         let mut secret = [0; 32];
         std::str::from_utf8(&text)
             .ok()
@@ -130,6 +146,7 @@ impl SigningKey {
         Ok(Self(secret))
     }
 
+    /// Vouch for a release: its name, archive, profile, title and tags.
     pub fn sign(&self, release: &Release) -> Result<Signature> {
         let (purpose, snapshot) = statement(release)?;
         Ok(Signature {
@@ -143,6 +160,7 @@ impl SigningKey {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Signature {
+    /// The key that signed.
     pub key: PublicKey,
     /// A SAC1 COSE Sign1 attestation in hexadecimal.
     pub cose: String,
@@ -241,15 +259,28 @@ impl Release {
     pub(crate) fn conflict(&self, other: &Self) -> Error {
         let reference = &self.reference;
         Error::Conflict(if self.artifact != other.artifact {
-            reference.clone()
+            format!(
+                "{reference} already names another archive, and a release never changes; publish a new version"
+            )
         } else {
             match &self.profile {
                 Some(profile) => {
-                    format!("{reference} holds the same archive with --profile {profile}")
+                    format!("{reference} already holds this archive with --profile {profile}")
                 }
-                None => format!("{reference} holds the same archive without --profile"),
+                None => format!("{reference} already holds this archive without --profile"),
             }
         })
+    }
+
+    /// Combine this record with the one that a registry holds under the same
+    /// name. Fails with [`Error::Conflict`] if they publish different things.
+    /// Otherwise this record gains the signatures that only the other one has.
+    /// A [`Backend`](crate::Backend) calls this before it stores a release.
+    pub fn merge(&mut self, existing: &Self) -> Result<()> {
+        if !existing.same_content(self) {
+            return Err(existing.conflict(self));
+        }
+        self.add_signatures(&existing.signatures).map(|_| ())
     }
 
     /// Add the signatures of keys that have not signed yet. Returns whether
@@ -273,8 +304,11 @@ impl Release {
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(try_from = "String", into = "String")]
 pub enum Scope {
+    /// Every name, written `*`.
     All,
+    /// All names in a namespace.
     Namespace(String),
+    /// All versions of one name.
     Name(String, String),
 }
 
@@ -361,9 +395,10 @@ impl Policy {
         policy
     }
 
+    /// Read a policy file.
     pub fn load(path: &Path) -> Result<Self> {
         let policy: Self = read_json(path, MAX_RECORD_BYTES).map_err(|error| match error {
-            Error::NotFound(_) => Error::NotFound(format!("no trust policy at {}", path.display())),
+            Error::NotFound(_) => crate::store::in_file(path, io::ErrorKind::NotFound.into()),
             Error::Json(error) => Error::Invalid(format!("{}: {error}", path.display())),
             error => error,
         })?;
@@ -384,13 +419,17 @@ impl Policy {
         writeln!(file)?;
         file.as_file().sync_all()?;
         file.persist(path).map_err(|error| error.error)?;
+        flush_directory(parent)?;
+        barrier(parent)?;
         Ok(())
     }
 
+    /// Require one of these keys, or one that the scope has already.
     pub fn allow(&mut self, scope: Scope, keys: impl IntoIterator<Item = PublicKey>) {
         self.publishers.entry(scope).or_default().keys.extend(keys);
     }
 
+    /// Accept releases in this scope without a trusted signature.
     pub fn accept_unsigned(&mut self, scope: Scope) {
         self.publishers.entry(scope).or_default().unsigned = true;
     }
@@ -638,7 +677,7 @@ mod tests {
         assert_ne!(key.0, SigningKey::generate().unwrap().0);
         key.save(&path).unwrap();
         assert_eq!(SigningKey::load(&path).unwrap().0, key.0);
-        assert!(matches!(key.save(&path), Err(Error::Conflict(_))));
+        assert!(matches!(key.save(&path), Err(Error::Io(_))));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;

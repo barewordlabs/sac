@@ -33,10 +33,13 @@ fn target(length: u64) -> usize {
     target
 }
 
+/// Names stored bytes by their SHA-256 digest and length.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Blob {
+pub struct Blob {
+    /// SHA-256 digest in lowercase hexadecimal.
     pub sha256: String,
+    /// Length of the stored bytes.
     pub bytes: u64,
 }
 
@@ -48,7 +51,7 @@ impl Blob {
         }
     }
 
-    pub fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         check_digest(&self.sha256)?;
         if !(1..=MAX_BLOB_BYTES).contains(&self.bytes) {
             return Err(Error::Limit("stored blob size"));
@@ -56,6 +59,7 @@ impl Blob {
         Ok(())
     }
 
+    /// Whether `data` is what this names.
     pub fn check(&self, data: &[u8]) -> Result<()> {
         if data.len() as u64 != self.bytes || sha256(data) != self.sha256 {
             return Err(Error::Integrity("stored blob digest or length"));
@@ -73,32 +77,41 @@ pub(crate) struct Chunk {
     pub links: u64,
 }
 
+/// Which blobs an archive consists of, and how to restore its exact bytes from
+/// them. It serializes to the JSON that `registry/FORMAT.md` defines. A backend
+/// stores a layout as it is and needs to know only its [`blobs`](Self::blobs).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Layout {
-    pub format: String,
-    pub artifact: Artifact,
-    pub chunks: Vec<Chunk>,
-    pub links: Vec<Blob>,
+pub struct Layout {
+    pub(crate) format: String,
+    pub(crate) artifact: Artifact,
+    pub(crate) chunks: Vec<Chunk>,
+    pub(crate) links: Vec<Blob>,
     /// The archive's 160-byte trailer in hexadecimal.
-    pub trailer: String,
+    pub(crate) trailer: String,
 }
 
 impl Layout {
+    /// The archive that this restores.
+    pub fn artifact(&self) -> &Artifact {
+        &self.artifact
+    }
+
+    /// Check that all parts fit together. `maximum` bounds the archive.
     pub fn validate(&self, maximum: u64) -> Result<()> {
         self.artifact.validate()?;
         if self.format != FORMAT {
             return Err(Error::Invalid("unsupported archive layout".into()));
         }
         if self.artifact.bytes > maximum {
-            return Err(Error::Limit("artifact length"));
+            return Err(Error::Limit("archive size (see --max-bytes)"));
         }
         if self.chunks.len() > MAX_CHUNKS || self.links.len() > self.chunks.len() {
             return Err(Error::Limit("archive chunk count"));
         }
         let mut length = (wire::PREAMBLE_SIZE + wire::TRAILER_SIZE) as u64;
         let mut entries = 0u64;
-        for blob in self.blobs() {
+        for blob in self.sequence() {
             blob.validate()?;
         }
         for chunk in &self.chunks {
@@ -130,7 +143,7 @@ impl Layout {
     }
 
     /// Every blob that the archive needs, in archive order, with repeats.
-    pub fn blobs(&self) -> impl Iterator<Item = Blob> {
+    pub(crate) fn sequence(&self) -> impl Iterator<Item = Blob> {
         let chunks = self.chunks.iter().map(|chunk| Blob {
             sha256: chunk.sha256.clone(),
             bytes: chunk.bytes,
@@ -138,8 +151,9 @@ impl Layout {
         self.links.iter().cloned().chain(chunks)
     }
 
-    pub fn unique_blobs(&self) -> Vec<Blob> {
-        let mut blobs: Vec<_> = self.blobs().collect();
+    /// Every blob that the archive needs, once.
+    pub fn blobs(&self) -> Vec<Blob> {
+        let mut blobs: Vec<_> = self.sequence().collect();
         blobs.sort();
         blobs.dedup();
         blobs
@@ -274,9 +288,12 @@ impl<S: ReadAt + ?Sized> Headers<'_, S> {
 
 /// Find the chunk boundaries. Returns every chunk's start, then the trailer's
 /// offset, and the number of frames.
-fn boundaries(source: &(impl ReadAt + ?Sized), length: u64) -> Result<(Vec<u64>, u64)> {
+fn boundaries(
+    source: &(impl ReadAt + ?Sized),
+    length: u64,
+    target: usize,
+) -> Result<(Vec<u64>, u64)> {
     let end = length - wire::TRAILER_SIZE as u64;
-    let target = target(length);
     let mut headers = Headers {
         source,
         end,
@@ -298,7 +315,7 @@ fn boundaries(source: &(impl ReadAt + ?Sized), length: u64) -> Result<(Vec<u64>,
         let mut start = *starts.last().expect("the first chunk has a start");
         // A large frame stands alone, so its reuse never depends on neighbors.
         let alone = span >= target / 2;
-        if offset > start && (alone || (offset - start) as usize + span > 8 * target) {
+        if offset > start && (alone || (offset - start) as usize + span > 2 * target) {
             starts.push(offset);
             start = offset;
         }
@@ -306,10 +323,14 @@ fn boundaries(source: &(impl ReadAt + ?Sized), length: u64) -> Result<(Vec<u64>,
             .checked_add(span as u64)
             .filter(|next| *next <= end)
             .ok_or(Error::Integrity("frame overlaps SAC trailer"))?;
-        // Cut with a chance proportional to the frame's length.
+        // Cut with a chance proportional to the frame's length. The chance is
+        // small before the target and large after it, which keeps chunks close
+        // to the target. An edit lands in a large chunk more often than in a
+        // small one, so equal sizes make edits cheaper.
+        let size = (offset - start) as usize;
+        let (against, favor) = if size < target { (8, 1) } else { (1, 8) };
         if alone
-            || (offset - start) as usize >= target / 4
-                && word * (target as u64) < (span as u64) << 32
+            || size >= target / 2 && word * target as u64 * against < (span as u64 * favor) << 32
         {
             starts.push(offset);
         }
@@ -368,6 +389,16 @@ pub(crate) fn split<S: ReadAt + Sync + ?Sized>(
     length: u64,
     emit: impl Fn(Kind, &Blob, &[u8]) -> Result<()> + Sync,
 ) -> Result<Split> {
+    split_to(source, length, target(length), emit)
+}
+
+/// Like `split`, with another average chunk size.
+pub(crate) fn split_to<S: ReadAt + Sync + ?Sized>(
+    source: &S,
+    length: u64,
+    target: usize,
+    emit: impl Fn(Kind, &Blob, &[u8]) -> Result<()> + Sync,
+) -> Result<Split> {
     if length < (wire::PREAMBLE_SIZE + wire::TRAILER_SIZE) as u64 {
         return Err(Error::Invalid("truncated sealed SAC1 archive".into()));
     }
@@ -381,7 +412,7 @@ pub(crate) fn split<S: ReadAt + Sync + ?Sized>(
     }
     let mut trailer = [0; wire::TRAILER_SIZE];
     source.read_exact_at(length - wire::TRAILER_SIZE as u64, &mut trailer)?;
-    let (starts, frames) = boundaries(source, length)?;
+    let (starts, frames) = boundaries(source, length, target)?;
     let indexes: Vec<_> = (0..starts.len() - 1).collect();
     let finished: Vec<OnceLock<(Chunk, Vec<u8>)>> =
         indexes.iter().map(|_| OnceLock::new()).collect();
@@ -485,6 +516,15 @@ impl Plan {
     /// Approximate resident size, for cache accounting.
     pub fn weight(&self) -> usize {
         192 * (self.layout.chunks.len() + self.layout.links.len()) + 1024
+    }
+
+    /// Where the section that starts at `start` ends.
+    pub fn end(&self, section: Section, start: u64) -> u64 {
+        match section {
+            Section::Preamble => self.starts[0],
+            Section::Chunk(index) => self.starts[index + 1],
+            Section::Trailer => start + wire::TRAILER_SIZE as u64,
+        }
     }
 
     /// The section at an archive offset, and that section's own offset.

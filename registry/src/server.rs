@@ -8,15 +8,16 @@ use crate::{
     Result,
     http::{PUBLICATION_MEDIA, Publication, valid_token},
     layout::Blob,
+    metrics::Metrics,
 };
 use axum::{
     Router,
     body::{Body, Bytes},
-    extract::{Path as Route, Query as Parameters, Request, State},
+    extract::{MatchedPath, Path as Route, Query as Parameters, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{get, post},
 };
 use http_body_util::BodyExt as _;
 use hyper_util::{
@@ -32,7 +33,10 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     net::IpAddr,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -44,19 +48,30 @@ use tokio::{
     task,
     time::{Sleep, sleep, timeout},
 };
+use zeroize::Zeroizing;
 
 const MAX_PUBLICATION_BYTES: u64 = MAX_LAYOUT_BYTES + MAX_RECORD_BYTES + 64;
 /// Disk reads that run at the same time.
 const READS: usize = 32;
+/// Headroom above one maximum-sized archive for concurrent blob uploads in
+/// staging. Bounds total disk usage across all simultaneous uploads without
+/// head-of-line blocking stalled small requests.
+const STAGING_HEADROOM_BYTES: u64 = 512 << 20;
 /// Archives that are validated at the same time. Validation is CPU bound.
 const ADMISSIONS: usize = 4;
-/// Publications that wait for validation or for their client to ask again.
+/// Publications that are currently running or waiting for an admission slot.
 const MAX_JOBS: usize = 64;
+/// Completed publication outcomes cached briefly for clients returning after 202.
+const MAX_COMPLETED_JOBS: usize = 256;
 const PIECE: usize = 256 << 10;
 const BODY_IDLE: Duration = Duration::from_secs(30);
+/// Hard cap on total request body receive duration.
+const BODY_TOTAL: Duration = Duration::from_secs(600);
+/// Minimum average upload rate enforced after `BODY_IDLE` to stop slow-body trickling.
+const MIN_UPLOAD_BYTES_PER_SEC: u64 = 16 * 1024;
 /// Answer before common proxy timeouts, then let the client ask again.
 const PUBLICATION_WAIT: Duration = Duration::from_secs(20);
-const JOB_LIFETIME: Duration = Duration::from_secs(600);
+const COMPLETED_JOB_LIFETIME: Duration = Duration::from_secs(60);
 
 /// Who may use the service. Without any token and without `public_read`, the
 /// service is open and answers only requests that name a loopback host.
@@ -68,6 +83,28 @@ pub struct Access {
     pub read_token: Option<String>,
     /// Permits anonymous reading.
     pub public_read: bool,
+}
+
+struct SecretAccess {
+    token: Option<Zeroizing<String>>,
+    read_token: Option<Zeroizing<String>>,
+    public_read: bool,
+}
+
+impl From<Access> for SecretAccess {
+    fn from(access: Access) -> Self {
+        Self {
+            token: access.token.map(Zeroizing::new),
+            read_token: access.read_token.map(Zeroizing::new),
+            public_read: access.public_read,
+        }
+    }
+}
+
+impl SecretAccess {
+    fn is_open(&self) -> bool {
+        self.token.is_none() && self.read_token.is_none() && !self.public_read
+    }
 }
 
 impl Access {
@@ -82,25 +119,99 @@ impl Access {
         }
         Ok(())
     }
+}
 
-    fn is_open(&self) -> bool {
-        self.token.is_none() && self.read_token.is_none() && !self.public_read
+#[derive(Default)]
+struct Jobs {
+    in_flight: HashMap<String, watch::Receiver<Option<Outcome>>>,
+    completed: HashMap<String, (Outcome, Instant)>,
+}
+
+impl Jobs {
+    fn prune_completed(&mut self, now: Instant) {
+        self.completed
+            .retain(|_, (_, at)| now.saturating_duration_since(*at) < COMPLETED_JOB_LIFETIME);
+    }
+
+    fn record_completed(&mut self, key: String, outcome: Outcome) {
+        let now = Instant::now();
+        self.prune_completed(now);
+        while self.completed.len() >= MAX_COMPLETED_JOBS {
+            let Some(oldest) = self
+                .completed
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.completed.remove(&oldest);
+        }
+        self.completed.insert(key, (outcome, now));
     }
 }
 
 struct Shared {
     registry: Registry,
     writable: bool,
-    access: Access,
+    access: SecretAccess,
     reads: Semaphore,
+    staged_bytes: Arc<AtomicU64>,
+    max_staged_bytes: u64,
     admissions: Arc<Semaphore>,
-    jobs: Mutex<HashMap<String, Job>>,
+    jobs: Mutex<Jobs>,
     publication_wait: Duration,
+    metrics: Arc<Metrics>,
+}
+
+struct StagingQuota {
+    counter: Arc<AtomicU64>,
+    limit: u64,
+    reserved: u64,
+}
+
+impl StagingQuota {
+    fn new(server: &Shared) -> Self {
+        Self {
+            counter: server.staged_bytes.clone(),
+            limit: server.max_staged_bytes,
+            reserved: 0,
+        }
+    }
+
+    fn reserve(&mut self, bytes: u64) -> HttpResult<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let ok = self
+            .counter
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                let next = current.checked_add(bytes)?;
+                (next <= self.limit).then_some(next)
+            })
+            .is_ok();
+        if !ok {
+            return Err(Failure::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "busy",
+                "too many upload bytes are in progress",
+            ));
+        }
+        self.reserved += bytes;
+        Ok(())
+    }
+}
+
+impl Drop for StagingQuota {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            self.counter.fetch_sub(self.reserved, Ordering::Release);
+        }
+    }
 }
 
 type Server = Arc<Shared>;
 type Outcome = Arc<std::result::Result<Release, Failure>>;
-type Job = watch::Receiver<Option<Outcome>>;
 
 /// Build the service. Writes also need `writable` and a writable registry.
 pub fn router(registry: Registry, writable: bool, access: Access) -> Result<Router> {
@@ -117,6 +228,8 @@ fn build(
     if writable && !registry.writable() {
         return Err(Error::Invalid("the registry is open for reading".into()));
     }
+    let max_staged_bytes = registry.maximum().saturating_add(STAGING_HEADROOM_BYTES);
+    let metrics = Arc::new(Metrics::default());
     Ok(Router::new()
         .route("/v1/releases", get(list))
         .route(
@@ -124,25 +237,44 @@ fn build(
             get(resolve).put(publish),
         )
         .route("/v1/blobs/missing", post(missing_blobs))
-        .route("/v1/blobs/{digest}", put(put_blob))
+        .route("/v1/blobs/{digest}", get(get_blob).put(put_blob))
+        .route("/v1/layouts/{digest}", get(layout))
         .route("/v1/archives/{digest}", get(archive))
         .route("/healthz", get(health))
+        .route("/metrics", get(render_metrics))
         .fallback(async || Failure::new(StatusCode::NOT_FOUND, "not_found", "no such route"))
         .with_state(Arc::new(Shared {
             registry,
             writable,
-            access,
+            access: SecretAccess::from(access),
             reads: Semaphore::new(READS),
+            staged_bytes: Arc::new(AtomicU64::new(0)),
+            max_staged_bytes,
             admissions: Arc::new(Semaphore::new(ADMISSIONS)),
-            jobs: Mutex::new(HashMap::new()),
+            jobs: Mutex::new(Jobs::default()),
             publication_wait,
-        })))
+            metrics: metrics.clone(),
+        }))
+        .layer(middleware::from_fn_with_state(metrics, count)))
+}
+
+async fn count(State(metrics): State<Arc<Metrics>>, request: Request, next: Next) -> Response {
+    let started = Instant::now();
+    let _active = metrics.begin();
+    let method = request.method().clone();
+    let route = request.extensions().get::<MatchedPath>().cloned();
+    let response = next.run(request).await;
+    let route = route.as_ref().map_or("other", MatchedPath::as_str);
+    metrics.record(route, &method, response.status(), started.elapsed());
+    response
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Action {
     Read,
     Write,
+    /// See how the service is used. Public reading does not include this.
+    Observe,
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&[u8]> {
@@ -155,7 +287,7 @@ fn bearer(headers: &HeaderMap) -> Option<&[u8]> {
 
 fn loopback_host(headers: &HeaderMap) -> bool {
     let Some(host) = headers.get(header::HOST) else {
-        return true;
+        return false;
     };
     let Some(host) = host
         .to_str()
@@ -176,7 +308,7 @@ impl Shared {
     fn authorize(&self, headers: &HeaderMap, action: Action) -> HttpResult<()> {
         let denied = |message| Err(Failure::new(StatusCode::FORBIDDEN, "denied", message));
         let supplied = bearer(headers);
-        let holds = |token: &Option<String>| {
+        let holds = |token: &Option<Zeroizing<String>>| {
             token.as_ref().is_some_and(|token| {
                 supplied.is_some_and(|given| bool::from(token.as_bytes().ct_eq(given)))
             })
@@ -194,7 +326,12 @@ impl Shared {
             if action == Action::Write && reader {
                 return denied("this token permits reading only");
             }
-            if !(action == Action::Read && (reader || self.access.public_read)) {
+            let permitted = match action {
+                Action::Read => reader || self.access.public_read,
+                Action::Observe => reader,
+                Action::Write => false,
+            };
+            if !permitted {
                 return Err(Failure::new(
                     StatusCode::UNAUTHORIZED,
                     "unauthorized",
@@ -341,6 +478,15 @@ async fn health(State(server): State<Server>) -> HttpResult<Response> {
     json(&serde_json::json!({"status": "ok"}), StatusCode::OK)
 }
 
+async fn render_metrics(
+    State(server): State<Server>,
+    headers: HeaderMap,
+) -> HttpResult<impl IntoResponse> {
+    server.authorize(&headers, Action::Observe)?;
+    let media = "text/plain; version=0.0.4; charset=utf-8";
+    Ok(([(header::CONTENT_TYPE, media)], server.metrics.render()))
+}
+
 async fn list(
     State(server): State<Server>,
     headers: HeaderMap,
@@ -377,9 +523,16 @@ fn declared_length(headers: &HeaderMap, maximum: u64) -> HttpResult<()> {
     Ok(())
 }
 
-async fn next_piece(body: &mut Body) -> HttpResult<Option<Bytes>> {
+async fn next_piece(body: &mut Body, wait: Duration) -> HttpResult<Option<Bytes>> {
+    if wait.is_zero() {
+        return Err(Failure::new(
+            StatusCode::REQUEST_TIMEOUT,
+            "timeout",
+            "the request body took too long",
+        ));
+    }
     loop {
-        let frame = timeout(BODY_IDLE, body.frame()).await.map_err(|_| {
+        let frame = timeout(wait, body.frame()).await.map_err(|_| {
             Failure::new(
                 StatusCode::REQUEST_TIMEOUT,
                 "timeout",
@@ -403,8 +556,12 @@ async fn next_piece(body: &mut Body) -> HttpResult<Option<Bytes>> {
 /// of the body is read and dropped first.
 async fn refuse<T>(mut body: Body, failure: Failure) -> HttpResult<T> {
     let drain = async {
+        let deadline = Instant::now() + Duration::from_secs(10);
         let mut remaining = 2 * MAX_BLOB_BYTES;
-        while let Ok(Some(piece)) = next_piece(&mut body).await {
+        while let Some(wait) = deadline.checked_duration_since(Instant::now())
+            && !wait.is_zero()
+            && let Ok(Some(piece)) = next_piece(&mut body, wait).await
+        {
             remaining = remaining.saturating_sub(piece.len() as u64);
             if remaining == 0 {
                 break;
@@ -416,28 +573,53 @@ async fn refuse<T>(mut body: Body, failure: Failure) -> HttpResult<T> {
 }
 
 async fn collect(mut body: Body, maximum: u64) -> HttpResult<Vec<u8>> {
+    let deadline = Instant::now() + BODY_IDLE;
     let mut bytes = Vec::new();
-    while let Some(piece) = next_piece(&mut body).await? {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let Some(piece) = next_piece(&mut body, remaining).await? else {
+            return Ok(bytes);
+        };
         if (bytes.len() + piece.len()) as u64 > maximum {
             return Err(Error::Limit("request body size").into());
         }
         bytes.extend_from_slice(&piece);
     }
-    Ok(bytes)
 }
 
 /// Write a request body to a file and return its length and SHA-256.
-async fn receive(mut body: Body, file: File, maximum: u64) -> HttpResult<(u64, String)> {
+async fn receive(
+    mut body: Body,
+    file: File,
+    maximum: u64,
+    quota: &mut StagingQuota,
+) -> HttpResult<(u64, String)> {
+    let started = Instant::now();
+    let hard_deadline = started + BODY_TOTAL;
     let mut state = (file, Sha256::new());
     let mut buffer = Vec::with_capacity(PIECE);
     let mut length = 0u64;
     loop {
-        let piece = next_piece(&mut body).await?;
+        let wait = BODY_IDLE.min(hard_deadline.saturating_duration_since(Instant::now()));
+        let piece = next_piece(&mut body, wait).await?;
         let done = piece.is_none();
         if let Some(piece) = piece {
-            length += piece.len() as u64;
+            let chunk_len = piece.len() as u64;
+            length += chunk_len;
             if length > maximum {
                 return Err(Error::Limit("request body size").into());
+            }
+            quota.reserve(chunk_len)?;
+            let elapsed = started.elapsed();
+            if elapsed > BODY_TOTAL
+                || (elapsed > BODY_IDLE
+                    && length < elapsed.as_secs().saturating_mul(MIN_UPLOAD_BYTES_PER_SEC))
+            {
+                return Err(Failure::new(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "timeout",
+                    "the request body took too long",
+                ));
             }
             buffer.extend_from_slice(&piece);
         }
@@ -477,6 +659,31 @@ async fn missing_blobs(
     json(&missing, StatusCode::OK)
 }
 
+/// How an archive is stored, for a client that wants only some of its blobs.
+async fn layout(
+    State(server): State<Server>,
+    Route(digest): Route<String>,
+    headers: HeaderMap,
+) -> HttpResult<Response> {
+    server.authorize(&headers, Action::Read)?;
+    crate::check_digest(&digest)?;
+    let plan = server.read(move |registry| registry.plan(&digest)).await?;
+    json(&plan.layout, StatusCode::OK)
+}
+
+async fn get_blob(
+    State(server): State<Server>,
+    Route(digest): Route<String>,
+    headers: HeaderMap,
+) -> HttpResult<Response> {
+    server.authorize(&headers, Action::Read)?;
+    crate::check_digest(&digest)?;
+    let data = server
+        .read(move |registry| registry.stored_blob(&digest))
+        .await?;
+    Ok(([(header::CONTENT_TYPE, "application/octet-stream")], data).into_response())
+}
+
 async fn put_blob(
     State(server): State<Server>,
     Route(digest): Route<String>,
@@ -490,10 +697,11 @@ async fn put_blob(
     if let Err(failure) = permitted {
         return refuse(body, failure).await;
     }
+    let mut quota = StagingQuota::new(&server);
     let registry = server.registry.clone();
     let staged = blocking(move || registry.stage(&registry.share()?)).await?;
     let file = staged.file.reopen().map_err(Failure::internal)?;
-    let (bytes, received) = receive(body, file, MAX_BLOB_BYTES).await?;
+    let (bytes, received) = receive(body, file, MAX_BLOB_BYTES, &mut quota).await?;
     if bytes == 0 || received != digest {
         return Err(Error::Integrity("received blob digest").into());
     }
@@ -571,10 +779,11 @@ async fn publish(
         let body = collect(body, MAX_PUBLICATION_BYTES).await?;
         return publish_layout(server, reference, body).await;
     }
+    let mut quota = StagingQuota::new(&server);
     let registry = server.registry.clone();
     let staged = blocking(move || registry.stage(&registry.share()?)).await?;
     let file = staged.file.reopen().map_err(Failure::internal)?;
-    receive(body, file, server.registry.maximum()).await?;
+    receive(body, file, server.registry.maximum(), &mut quota).await?;
     let _permit = server
         .admissions
         .acquire()
@@ -607,9 +816,16 @@ async fn publish_layout(
             .jobs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match jobs.get(&key) {
+        jobs.prune_completed(Instant::now());
+        if let Some((outcome, _)) = jobs.completed.remove(&key) {
+            return match outcome.as_ref() {
+                Ok(release) => json(release, StatusCode::CREATED),
+                Err(failure) => Err(failure.clone()),
+            };
+        }
+        match jobs.in_flight.get(&key) {
             Some(job) => job.clone(),
-            None if jobs.len() >= MAX_JOBS => {
+            None if jobs.in_flight.len() >= MAX_JOBS => {
                 return Err(Failure::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "busy",
@@ -620,7 +836,7 @@ async fn publish_layout(
                 let publication: Publication = serde_json::from_slice(&body)
                     .map_err(|error| Failure::invalid(error.to_string()))?;
                 let (sender, receiver) = watch::channel(None);
-                jobs.insert(key.clone(), receiver.clone());
+                jobs.in_flight.insert(key.clone(), receiver.clone());
                 tokio::spawn(run_publication(
                     server.clone(),
                     reference,
@@ -649,6 +865,7 @@ async fn publish_layout(
         .jobs
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .completed
         .remove(&key);
     match outcome.as_deref() {
         Some(Ok(release)) => json(release, StatusCode::CREATED),
@@ -666,30 +883,24 @@ async fn run_publication(
 ) {
     let permit = server.admissions.clone().acquire_owned().await;
     let registry = server.registry.clone();
-    let outcome = blocking(move || {
-        let _permit = permit;
-        registry.publish_layout(&reference, &publication.release, publication.layout, |_| {
-            Err(Error::Missing(1))
+    let outcome = Arc::new(
+        blocking(move || {
+            let _permit = permit;
+            registry.receive(&reference, &publication.release, publication.layout, |_| {
+                Err(Error::Missing(1))
+            })
         })
-    })
-    .await;
-    // Keep the outcome for a client that has yet to ask again.
-    if sender.send(Some(Arc::new(outcome))).is_ok() {
-        tokio::select! {
-            () = sender.closed() => (),
-            () = sleep(JOB_LIFETIME) => (),
-        }
-    }
-    let mut jobs = server
-        .jobs
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if jobs
-        .get(&key)
-        .is_some_and(|job| job.same_channel(&sender.subscribe()))
+        .await,
+    );
     {
-        jobs.remove(&key);
+        let mut jobs = server
+            .jobs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        jobs.in_flight.remove(&key);
+        jobs.record_completed(key, outcome.clone());
     }
+    let _ = sender.send(Some(outcome));
 }
 
 /// Whether an entity-tag list names this strong tag. `weak` permits the
@@ -857,6 +1068,7 @@ pub fn with_request_log(app: Router) -> Router {
 /// Connection limits for `serve`.
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
+    /// Connections that are open at the same time. Others wait.
     pub max_connections: usize,
     /// Time to receive a request's headers, and to keep an idle connection.
     pub header_timeout: Duration,
@@ -998,9 +1210,31 @@ impl AsyncWrite for Connection {
     }
 }
 
+/// Parse one header value in every way that requests need.
+#[cfg(fuzzing)]
+pub(crate) fn fuzz_headers(text: &str) {
+    for size in [0, 1, 10, u64::MAX] {
+        if let Some((start, end)) = parse_range(text, size) {
+            assert!(start < end && end <= size);
+        }
+    }
+    let Ok(value) = HeaderValue::from_str(text) else {
+        return;
+    };
+    let etag = "\"sha256:ab\"";
+    // Weak comparison accepts everything that strong comparison does.
+    assert!(!names_etag(&value, etag, false) || names_etag(&value, etag, true));
+    let headers = HeaderMap::from_iter([
+        (header::HOST, value.clone()),
+        (header::AUTHORIZATION, value),
+    ]);
+    let _ = (loopback_host(&headers), bearer(&headers));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Backend as _;
 
     /// With no waiting time, every unfinished publication answers 202 first.
     #[test]
@@ -1021,7 +1255,7 @@ mod tests {
         let good = root.path().join("good.sac");
         std::fs::write(&good, crate::fixture::Archive::default().build()).unwrap();
         let reference = Reference::new("team", "sample", "1").unwrap();
-        let release = client.publish(&reference, None, &good, 1 << 30).unwrap();
+        let release = client.publish_file(&reference, None, &good, &[]).unwrap();
         assert_eq!(registry.resolve(&reference).unwrap(), release);
         // A rejected archive reports its error the same way, not forever.
         let mut damaged = std::fs::read(&good).unwrap();
@@ -1030,11 +1264,70 @@ mod tests {
         let bad = root.path().join("bad.sac");
         std::fs::write(&bad, damaged).unwrap();
         let reference = Reference::new("team", "sample", "2").unwrap();
-        assert!(client.publish(&reference, None, &bad, 1 << 30).is_err());
+        assert!(client.publish_file(&reference, None, &bad, &[]).is_err());
         assert!(matches!(
             registry.resolve(&reference),
             Err(Error::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn abandoned_202_publications_never_exhaust_the_in_flight_job_cap() {
+        let root = tempfile::TempDir::new().unwrap();
+        let registry = Registry::create(root.path().join("registry"), 1 << 30).unwrap();
+        let app = build(registry.clone(), true, Access::default(), Duration::ZERO).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        runtime.spawn(serve(
+            listener,
+            app,
+            Options::default(),
+            std::future::pending(),
+        ));
+        let http = crate::http::client().unwrap();
+        let bytes = crate::fixture::Archive::default().build();
+        let good = root.path().join("good.sac");
+        std::fs::write(&good, &bytes).unwrap();
+        let layout = crate::archive::admit(
+            || Ok(File::open(&good)?),
+            1 << 30,
+            crate::archive::Check::Full,
+            |_, _, _| Ok(()),
+        )
+        .unwrap();
+        // Send > MAX_JOBS (64) layout publications that immediately get 202 and
+        // are abandoned without ever polling again.
+        for i in 0..(MAX_JOBS + 16) {
+            let reference = Reference::new("team", "flood", &format!("{i}")).unwrap();
+            let publication = Publication {
+                release: Release {
+                    reference: reference.to_string(),
+                    artifact: layout.artifact.clone(),
+                    profile: None,
+                    signatures: vec![],
+                },
+                layout: layout.clone(),
+            };
+            let body = serde_json::to_vec(&publication).unwrap();
+            let response = http
+                .put(format!("{url}/v1/releases/team/flood/{i}"))
+                .header(header::IF_NONE_MATCH, "*")
+                .header(header::CONTENT_TYPE, PUBLICATION_MEDIA)
+                .body(body)
+                .send()
+                .unwrap();
+            assert_ne!(
+                response.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "abandoned 202 jobs caused 503 on publication {i}"
+            );
+        }
+        // A legitimate publication still succeeds afterward.
+        let client = crate::http::Client::new(&url, None).unwrap();
+        let reference = Reference::new("team", "after", "1").unwrap();
+        let release = client.publish_file(&reference, None, &good, &[]).unwrap();
+        assert_eq!(registry.resolve(&reference).unwrap(), release);
     }
 
     #[test]
@@ -1081,5 +1374,74 @@ mod tests {
         for host in ["evil.example", "127.0.0.1.evil.example", "10.0.0.1", ""] {
             assert!(!accepts(host), "{host}");
         }
+        // Missing Host header must also fail closed on an open loopback server.
+        assert!(!loopback_host(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn malformed_archive_with_overlapping_frame_returns_400_never_500() {
+        let root = tempfile::TempDir::new().unwrap();
+        let registry = Registry::create(root.path().join("registry"), 1 << 30).unwrap();
+        let app = build(registry, true, Access::default(), Duration::from_secs(5)).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        runtime.spawn(serve(
+            listener,
+            app,
+            Options::default(),
+            std::future::pending(),
+        ));
+        let http = crate::http::client().unwrap();
+        // Take a valid sealed archive and splice 8 junk bytes just before the trailer
+        // so the last record span cannot hold a 56-byte frame header.
+        let mut bad = crate::fixture::Archive::default().build();
+        let split_at = bad.len() - 160;
+        bad.splice(split_at..split_at, [0u8; 8]);
+        let response = http
+            .put(format!("{url}/v1/releases/team/bad/1"))
+            .header(header::IF_NONE_MATCH, "*")
+            .body(bad)
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn staging_quota_caps_concurrent_bytes_and_releases_on_drop() {
+        let counter = Arc::new(AtomicU64::new(0));
+        let mut a = StagingQuota {
+            counter: counter.clone(),
+            limit: 100,
+            reserved: 0,
+        };
+        let mut b = StagingQuota {
+            counter: counter.clone(),
+            limit: 100,
+            reserved: 0,
+        };
+        assert!(a.reserve(60).is_ok());
+        assert!(b.reserve(40).is_ok());
+        assert_eq!(counter.load(Ordering::Acquire), 100);
+        let err = b.reserve(1).unwrap_err();
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        drop(a);
+        assert_eq!(counter.load(Ordering::Acquire), 40);
+        assert!(b.reserve(60).is_ok());
+        drop(b);
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn next_piece_rejects_expired_deadline_immediately() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut body = Body::from("hello");
+            let err = next_piece(&mut body, Duration::ZERO).await.unwrap_err();
+            assert_eq!(err.status, StatusCode::REQUEST_TIMEOUT);
+        });
     }
 }

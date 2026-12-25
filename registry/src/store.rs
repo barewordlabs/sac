@@ -3,10 +3,12 @@
 use crate::{
     Artifact, Error, MAX_LAYOUT_BYTES, MAX_RECORD_BYTES, Page, Query, Reference, Release, Result,
     archive::{ArchiveReader, Check, admit, sections},
+    backend::{Archive, Backend, Load, Settings},
     cache::Cache,
     check_digest,
     durable::{barrier, ensure_directory, flush, flush_directory},
-    layout::{Blob, Layout, Plan, Section},
+    layout::{Blob, Kind, Layout, Plan, Section},
+    progress::{Observer, Step},
     transfer::{WORKERS, copy_bounded, parallel},
     trust::{Policy, Signature, SigningKey},
 };
@@ -18,6 +20,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
+    time::SystemTime,
 };
 use tempfile::{NamedTempFile, TempPath};
 
@@ -30,11 +33,14 @@ const MAX_PAGE_BYTES: u64 = 4 << 20;
 
 struct Inner {
     root: PathBuf,
-    maximum: u64,
     writable: bool,
-    plans: Cache<String, Plan>,
+    /// Layouts by archive, with the time and length of their file.
+    plans: Cache<(String, SystemTime, u64), Plan>,
     links: Cache<String, Vec<u8>>,
-    sections: Cache<(String, u64), Vec<u8>>,
+    /// Restored sections by archive, start and end. Two layouts of the same
+    /// archive can divide it differently.
+    sections: Cache<(String, u64, u64), Vec<u8>>,
+    settings: Settings,
 }
 
 /// A registry directory. Clones share their caches.
@@ -46,7 +52,7 @@ impl std::fmt::Debug for Registry {
         formatter
             .debug_struct("Registry")
             .field("root", &self.0.root)
-            .field("maximum", &self.0.maximum)
+            .field("maximum", &self.0.settings.maximum)
             .field("writable", &self.0.writable)
             .finish()
     }
@@ -140,10 +146,7 @@ pub(crate) fn read_format(root: &Path) -> Result<StoreFormat> {
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(Error::NotFound(format!(
-                    "no SAC registry at {}",
-                    root.display()
-                )));
+                return Err(Error::NoRegistry(root.display().to_string()));
             }
             Err(error) => return Err(error.into()),
         }
@@ -170,9 +173,14 @@ impl Registry {
     }
 
     fn open_existing(path: impl AsRef<Path>, maximum: u64, writable: bool) -> Result<Self> {
-        let root = fs::canonicalize(&path).map_err(|error| {
+        let path = path.as_ref();
+        at_path(path, Self::open_in(path, maximum, writable))
+    }
+
+    fn open_in(path: &Path, maximum: u64, writable: bool) -> Result<Self> {
+        let root = fs::canonicalize(path).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
-                Error::NotFound(format!("no SAC registry at {}", path.as_ref().display()))
+                Error::NoRegistry(path.display().to_string())
             } else {
                 error.into()
             }
@@ -184,9 +192,34 @@ impl Registry {
     }
 
     /// Open a registry for reading and writing, and create it if necessary.
+    ///
+    /// A new registry needs an empty directory, so that a mistyped path never
+    /// mixes a registry with other files.
     pub fn create(path: impl AsRef<Path>, maximum: u64) -> Result<Self> {
-        fs::create_dir_all(&path)?;
+        let path = path.as_ref();
+        at_path(path, Self::create_in(path, maximum))
+    }
+
+    fn create_in(path: &Path, maximum: u64) -> Result<Self> {
+        fs::create_dir_all(path)?;
         let root = fs::canonicalize(path)?;
+        if !root.join("format").exists() {
+            for entry in fs::read_dir(&root)? {
+                let name = entry?.file_name();
+                let name = name.to_string_lossy();
+                // An interrupted creation leaves our own entries. The root of
+                // a volume holds entries that the system made.
+                let expected = DIRECTORIES.contains(&&*name)
+                    || matches!(&*name, "lock" | "lost+found" | "System Volume Information")
+                    || name.starts_with('.');
+                if !expected {
+                    return Err(Error::Invalid(format!(
+                        "{} is not a registry, and it holds other files such as {name}; a new registry needs an empty directory",
+                        path.display()
+                    )));
+                }
+            }
+        }
         let mut changed = false;
         for name in DIRECTORIES {
             changed |= ensure_directory(&root.join(name))?;
@@ -217,13 +250,17 @@ impl Registry {
                 "maximum artifact size must be positive".into(),
             ));
         }
+        let settings = Settings {
+            maximum,
+            ..Settings::default()
+        };
         Ok(Self(Arc::new(Inner {
             root,
-            maximum,
             writable,
             plans: Cache::new(32 << 20),
             links: Cache::new(16 << 20),
             sections: Cache::new(0),
+            settings,
         })))
     }
 
@@ -231,20 +268,40 @@ impl Registry {
     /// a server that answers many small ranges.
     #[must_use]
     pub fn with_cache(self, bytes: usize) -> Self {
+        self.rebuild(bytes, self.0.settings.clone())
+    }
+
+    /// Report the progress of publications, downloads and verification.
+    #[must_use]
+    pub fn with_observer(self, observer: Arc<dyn Observer>) -> Self {
+        let settings = Settings {
+            observer,
+            ..self.0.settings.clone()
+        };
+        self.rebuild(self.0.sections.budget(), settings)
+    }
+
+    fn rebuild(&self, sections: usize, settings: Settings) -> Self {
         Self(Arc::new(Inner {
             root: self.0.root.clone(),
-            maximum: self.0.maximum,
             writable: self.0.writable,
             plans: Cache::new(32 << 20),
             links: Cache::new(16 << 20),
-            sections: Cache::new(bytes),
+            sections: Cache::new(sections),
+            settings,
         }))
     }
 
-    pub fn maximum(&self) -> u64 {
-        self.0.maximum
+    pub(crate) fn observer(&self) -> &dyn Observer {
+        &*self.0.settings.observer
     }
 
+    /// The largest archive that this handle accepts.
+    pub fn maximum(&self) -> u64 {
+        self.0.settings.maximum
+    }
+
+    /// Whether this handle can change the registry.
     pub fn writable(&self) -> bool {
         self.0.writable
     }
@@ -267,12 +324,14 @@ impl Registry {
         if !self.0.writable {
             return Err(Error::Invalid("the registry is open for reading".into()));
         }
-        Ok(OpenOptions::new()
+        let path = self.0.root.join("lock");
+        OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(self.0.root.join("lock"))?)
+            .open(&path)
+            .map_err(|error| in_file(&path, error))
     }
 
     /// Keep maintenance away while blobs are staged or not yet referenced.
@@ -280,6 +339,19 @@ impl Registry {
         let file = self.lock_file()?;
         file.lock_shared()?;
         Ok(Arc::new(Guard { _file: file }))
+    }
+
+    /// Coordinate read-only verification with exclusive maintenance (`collect`)
+    /// without requiring write access to the registry directory.
+    pub(crate) fn share_read(&self) -> Result<Option<Guard>> {
+        let path = self.0.root.join("lock");
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(in_file(&path, error)),
+        };
+        file.lock_shared()?;
+        Ok(Some(Guard { _file: file }))
     }
 
     /// Wait for writers in every process, then keep them out.
@@ -349,12 +421,12 @@ impl Registry {
         keys: &[SigningKey],
     ) -> Result<Release> {
         let mut staged = self.stage(&self.share()?)?;
-        copy_bounded(input, &mut staged.file, self.0.maximum)?;
+        copy_bounded(input, &mut staged.file, self.0.settings.maximum)?;
         self.publish_staged(reference, profile, staged, None, Author::Keys(keys))
     }
 
-    /// Publish the archive in a file, like `publish_signed`. Where the
-    /// filesystem can clone files, this copies no data.
+    /// Publish the archive in a file, like `publish_signed`. Reads through an
+    /// open descriptor into a private staging file with strict size bounds.
     pub fn publish_file(
         &self,
         reference: &Reference,
@@ -363,24 +435,24 @@ impl Registry {
         keys: &[SigningKey],
     ) -> Result<Release> {
         let path = path.as_ref();
-        if !fs::metadata(path)?.is_file() {
-            // A pipe has no length and can be read only once.
-            return self.publish_signed(reference, profile, File::open(path)?, keys);
+        let file = File::open(path).map_err(|error| {
+            if path.is_dir() {
+                directory(path)
+            } else {
+                in_file(path, error)
+            }
+        })?;
+        let metadata = file.metadata().map_err(|error| in_file(path, error))?;
+        if metadata.is_dir() {
+            return Err(directory(path));
         }
-        if fs::metadata(path)?.len() > self.0.maximum {
-            return Err(Error::Limit("artifact length"));
+        if metadata.is_file() && metadata.len() > self.0.settings.maximum {
+            return Err(Error::Limit("archive size (see --max-bytes)"));
         }
-        let guard = self.share()?;
-        // Cloning needs a destination that does not exist yet. Only registry
-        // processes write to this directory, and each picks a random name.
-        let name = self.stage(&guard)?.file.into_temp_path().to_path_buf();
-        let clone = TempPath::try_from_path(name)?;
-        fs::copy(path, &clone)?;
-        let staged = Staged {
-            file: NamedTempFile::from_parts(File::open(&clone)?, clone),
-            _guard: guard,
-        };
-        self.publish_staged(reference, profile, staged, None, Author::Keys(keys))
+        at_path(
+            &self.0.root,
+            self.publish_signed(reference, profile, file, keys),
+        )
     }
 
     pub(crate) fn publish_staged(
@@ -388,21 +460,41 @@ impl Registry {
         reference: &Reference,
         profile: Option<&str>,
         staged: Staged,
-        expected: Option<&Layout>,
+        expected: Option<&Artifact>,
         author: Author<'_>,
+    ) -> Result<Release> {
+        self.publish_staged_with_verified(reference, profile, staged, expected, author, None)
+    }
+
+    fn publish_staged_with_verified(
+        &self,
+        reference: &Reference,
+        profile: Option<&str>,
+        staged: Staged,
+        expected: Option<&Artifact>,
+        author: Author<'_>,
+        verified_blobs: Option<&std::collections::HashSet<String>>,
     ) -> Result<Release> {
         // Blobs reach the shared store only after the whole archive passes.
         let incoming: Mutex<Vec<(Blob, TempPath)>> = Mutex::default();
+        let length = fs::metadata(staged.file.path())?.len();
+        self.observer().start(Step::Checking, Some(length));
         let layout = admit(
             || Ok(File::open(staged.file.path())?),
-            self.0.maximum,
+            self.0.settings.maximum,
             Check::Full,
-            |_, blob, data| {
-                if !holds(&self.blob_path(&blob.sha256)?, data)? {
+            |kind, blob, data| {
+                let already_verified = verified_blobs.is_some_and(|set| set.contains(&blob.sha256))
+                    || holds(&self.blob_path(&blob.sha256)?, data)?;
+                if !already_verified {
                     let mut file = NamedTempFile::new_in(self.directory("staging"))?;
                     file.write_all(data)?;
                     // A repeated blob replaces an equal file later.
                     lock(&incoming).push((blob.clone(), file.into_temp_path()));
+                }
+                // Links describe the archive, and are not a part of it.
+                if kind == Kind::Chunk {
+                    self.observer().advance(blob.bytes);
                 }
                 Ok(())
             },
@@ -422,8 +514,12 @@ impl Registry {
         };
         release.add_signatures(&signatures)?;
         self.authorize(&release)?;
-        if expected.is_some_and(|expected| *expected != layout) {
-            return Err(Error::Integrity("received layout differs from the archive"));
+        // Its client may divide an archive differently. What counts is that the
+        // blobs restore the archive that the release describes.
+        if expected.is_some_and(|expected| *expected != layout.artifact) {
+            return Err(Error::Integrity(
+                "the release does not describe its archive",
+            ));
         }
         // Report a conflict before adding anything to the store.
         self.check_available(reference, &release)?;
@@ -447,12 +543,13 @@ impl Registry {
         let Some(policy) = self.publishers()? else {
             return Ok(());
         };
-        // Repairing a signed release takes its archive, not another signature.
+        // Repairing or restoring a signed release preserves its existing
+        // signatures, including when the record is currently marked deleted.
         let mut full = release.clone();
-        if let Ok(existing) = self.resolve(&reference)
-            && existing.same_content(release)
+        if let Ok(existing) = self.record(&reference)
+            && existing.release.same_content(release)
         {
-            full.add_signatures(&existing.signatures)?;
+            full.add_signatures(&existing.release.signatures)?;
         }
         policy.check(&full).map(|_| ())
     }
@@ -461,7 +558,7 @@ impl Registry {
     pub fn publishers(&self) -> Result<Option<Policy>> {
         match Policy::load(&self.0.root.join(PUBLISHERS)) {
             Ok(policy) => Ok(Some(policy)),
-            Err(Error::NotFound(_)) => Ok(None),
+            Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -479,15 +576,21 @@ impl Registry {
         Ok(policy)
     }
 
-    /// Add new signatures to a published release and return the full record.
+    /// Add new signatures to a published (or deleted) release and return the full record.
     fn add_signatures(&self, reference: &Reference, release: &Release) -> Result<Release> {
         let _guard = self.exclude()?;
-        let mut existing = self.resolve(reference)?;
-        if !existing.same_content(release) {
-            return Err(existing.conflict(release));
+        let mut record = self.record(reference)?;
+        if !record.release.same_content(release) {
+            return Err(record.release.conflict(release));
         }
         if let Some(policy) = self.publishers()? {
-            let new = |row: &&Signature| existing.signatures.iter().all(|old| old.key != row.key);
+            let new = |row: &&Signature| {
+                record
+                    .release
+                    .signatures
+                    .iter()
+                    .all(|old| old.key != row.key)
+            };
             for signature in release.signatures.iter().filter(new) {
                 if !policy.permits(reference, &signature.key) {
                     return Err(Error::Untrusted(format!(
@@ -497,10 +600,11 @@ impl Registry {
                 }
             }
         }
-        if existing.add_signatures(&release.signatures)? {
-            self.replace_record(reference, &existing, false)?;
+        let added = record.release.add_signatures(&release.signatures)?;
+        if added || record.deleted {
+            self.replace_record(reference, &record.release, false)?;
         }
-        Ok(existing)
+        Ok(record.release)
     }
 
     /// Replace a record. The caller excludes other writers.
@@ -535,7 +639,7 @@ impl Registry {
         // reused blobs are flushed as well. That costs little when clean.
         let mut paths = Vec::new();
         let mut directories = BTreeSet::from([self.directory("objects")]);
-        for blob in layout.unique_blobs() {
+        for blob in layout.blobs() {
             let path = self.blob_path(&blob.sha256)?;
             directories.extend(path.parent().map(Path::to_path_buf));
             paths.push(path);
@@ -545,10 +649,11 @@ impl Registry {
         parallel(&directories, WORKERS, |path| Ok(flush_directory(path)?))?;
         let archive = self.archive_path(&layout.artifact.sha256)?;
         let bytes = encode(layout, MAX_LAYOUT_BYTES)?;
-        if !holds(&archive, &bytes)? {
-            self.write_file(&bytes)?
-                .persist(&archive)
-                .map_err(|error| error.error)?;
+        if !holds(&archive, &bytes)?
+            && let Err(error) = self.write_file(&bytes)?.persist(&archive)
+            && !holds(&archive, &bytes)?
+        {
+            return Err(error.error.into());
         }
         flush(&archive)?;
         flush_directory(&self.directory("archives"))?;
@@ -576,11 +681,10 @@ impl Registry {
             if !existing.release.same_content(release) {
                 return Err(existing.release.conflict(release));
             }
-            if existing.deleted {
-                error.path.persist(&path).map_err(|error| error.error)?;
-            } else {
-                complete = existing.release == *release;
-            }
+            // Restoring a deleted record or merging additional signatures takes
+            // the exclusive lock in `add_signatures` so existing signatures are
+            // preserved atomically.
+            complete = !existing.deleted && existing.release == *release;
         }
         for parent in &parents {
             flush_directory(parent)?;
@@ -600,7 +704,7 @@ impl Registry {
 
     /// Publish an archive whose blobs are already stored, or that `load` can
     /// supply. `Error::Missing` lists the blobs that neither can provide.
-    pub(crate) fn publish_layout(
+    pub(crate) fn receive(
         &self,
         reference: &Reference,
         release: &Release,
@@ -620,9 +724,10 @@ impl Registry {
             Err(error) => return Err(error),
         };
         let guard = self.share()?;
-        let plan = Plan::new(layout, self.0.maximum)?;
+        let plan = Plan::new(layout, self.0.settings.maximum)?;
         let missing = Mutex::new(Vec::new());
-        parallel(&plan.layout.unique_blobs(), WORKERS, |blob| {
+        let repaired = Mutex::new(Vec::new());
+        parallel(&plan.layout.blobs(), WORKERS, |blob| {
             match self.load_blob(blob) {
                 Ok(_) => return Ok(()),
                 Err(Error::Missing(_) | Error::Integrity(_)) => (),
@@ -631,7 +736,12 @@ impl Registry {
             match load(blob) {
                 Ok(data) => {
                     blob.check(&data)?;
-                    self.store_blob(blob, &data)
+                    self.store_blob(blob, &data)?;
+                    repaired
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(self.blob_path(&blob.sha256)?);
+                    Ok(())
                 }
                 Err(Error::Missing(_)) => {
                     missing
@@ -652,27 +762,48 @@ impl Registry {
             self.remove_damaged(&missing)?;
             return Err(Error::Missing(missing.len()));
         }
-        // An intact release needs no second validation.
+        let repaired = repaired
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // An intact release needs no second validation, but any repaired or
+        // freshly stored blobs must be flushed durably before acknowledging.
         let stored = read_json::<Layout>(
             &self.archive_path(&plan.layout.artifact.sha256)?,
             MAX_LAYOUT_BYTES,
         );
         if published && stored.is_ok_and(|stored| stored == plan.layout) {
+            if !repaired.is_empty() {
+                let mut directories = BTreeSet::from([self.directory("objects")]);
+                for path in &repaired {
+                    directories.extend(path.parent().map(Path::to_path_buf));
+                }
+                parallel(&repaired, WORKERS, |path| Ok(flush(path)?))?;
+                let directories: Vec<_> = directories.into_iter().collect();
+                parallel(&directories, WORKERS, |path| Ok(flush_directory(path)?))?;
+                barrier(&self.0.root)?;
+            }
             drop(guard);
             return self.add_signatures(reference, release);
         }
+        let verified_blobs: std::collections::HashSet<String> = plan
+            .layout
+            .blobs()
+            .into_iter()
+            .map(|blob| blob.sha256)
+            .collect();
         let mut staged = self.stage(&guard)?;
         drop(guard);
         for (section, _) in sections(&plan) {
             let bytes = plan.restore(section, self)?;
             staged.file.write_all(&bytes)?;
         }
-        self.publish_staged(
+        self.publish_staged_with_verified(
             reference,
             release.profile.as_deref(),
             staged,
-            Some(&plan.layout),
+            Some(&plan.layout.artifact),
             Author::Signatures(&release.signatures),
+            Some(&verified_blobs),
         )
     }
 
@@ -709,21 +840,40 @@ impl Registry {
         Ok(data)
     }
 
+    /// A stored blob by its digest alone.
+    pub(crate) fn stored_blob(&self, digest: &str) -> Result<Vec<u8>> {
+        let bytes = match fs::metadata(self.blob_path(digest)?) {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(Error::NotFound(digest.into()));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        self.load_blob(&Blob {
+            sha256: digest.into(),
+            bytes,
+        })
+    }
+
     /// The subset of `blobs` that a client still has to send. Finding a blob
     /// restarts its grace period, so that collection cannot take it before
     /// the client's publication arrives.
     pub(crate) fn missing_blobs(&self, blobs: Vec<Blob>) -> Result<Vec<Blob>> {
         let _guard = self.share()?;
+        let mut seen = std::collections::HashSet::with_capacity(blobs.len());
         let mut missing = Vec::new();
         for blob in blobs {
             blob.validate()?;
+            if !seen.insert(blob.clone()) {
+                continue;
+            }
             let options = OpenOptions::new()
                 .read(true)
                 .write(cfg!(windows))
                 .open(self.blob_path(&blob.sha256)?);
             match options {
                 Ok(file) if file.metadata()?.len() == blob.bytes => {
-                    file.set_modified(std::time::SystemTime::now())?;
+                    file.set_modified(SystemTime::now())?;
                 }
                 Ok(_) => missing.push(blob),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => missing.push(blob),
@@ -750,25 +900,36 @@ impl Registry {
         let mut moves = Vec::with_capacity(staged.len());
         for (blob, source) in staged {
             let path = self.blob_path(&blob.sha256)?;
-            parents.extend(path.parent().map(Path::to_path_buf));
-            moves.push(Mutex::new(Some((source, path))));
+            let parent = path.parent().expect("a blob path has a parent");
+            if !parents.contains(parent) {
+                parents.insert(parent.to_path_buf());
+            }
+            moves.push(Mutex::new(Some((blob, source, path))));
         }
         for parent in &parents {
             ensure_directory(parent)?;
         }
-        parallel(&moves, WORKERS, |row| {
-            if let Some((source, path)) = lock(row).take() {
-                source.persist(path).map_err(|error| error.error)?;
-            }
-            Ok(())
+        parallel(&moves, WORKERS, |row| match lock(row).take() {
+            Some((blob, source, path)) => self.move_blob(&blob, source, &path),
+            None => Ok(()),
         })
     }
 
     fn install_blob(&self, blob: &Blob, staged: TempPath) -> Result<()> {
         let path = self.blob_path(&blob.sha256)?;
         ensure_directory(path.parent().expect("a blob path has a parent"))?;
-        staged.persist(path).map_err(|error| error.error)?;
-        Ok(())
+        self.move_blob(blob, staged, &path)
+    }
+
+    /// Windows does not always replace a file that somebody has open, such as
+    /// another publisher or a virus scanner. The name of a blob is its content,
+    /// so an intact file with that name is as good as the new one.
+    fn move_blob(&self, blob: &Blob, staged: TempPath, path: &Path) -> Result<()> {
+        match staged.persist(path) {
+            Ok(()) => Ok(()),
+            Err(_) if self.load_blob(blob).is_ok() => Ok(()),
+            Err(error) => Err(error.error.into()),
+        }
     }
 
     fn record(&self, reference: &Reference) -> Result<Record> {
@@ -791,6 +952,7 @@ impl Registry {
         })
     }
 
+    /// The record of a release.
     pub fn resolve(&self, reference: &Reference) -> Result<Release> {
         let record = self.record(reference)?;
         if record.deleted {
@@ -821,6 +983,7 @@ impl Registry {
             .as_ref()
             .map(|row| (&*row.namespace, &*row.name, &*row.version));
         let mut page = Page::default();
+        let mut last = None;
         let (mut scanned, mut bytes) = (0, 0);
         let root = self.directory("releases");
         for namespace in children(&root)? {
@@ -848,7 +1011,7 @@ impl Registry {
                     }
                     if page.releases.len() == limit || scanned == MAX_SCAN || bytes > MAX_PAGE_BYTES
                     {
-                        page.next = page.last.take();
+                        page.next = last;
                         return Ok(page);
                     }
                     scanned += 1;
@@ -868,11 +1031,10 @@ impl Registry {
                         }
                         Err(error) => return Err(error),
                     }
-                    page.last = Some(key);
+                    last = Some(key);
                 }
             }
         }
-        page.last = None;
         Ok(page)
     }
 
@@ -895,10 +1057,12 @@ impl Registry {
         Ok(())
     }
 
+    /// Random access to a stored archive by its SHA-256 digest.
     pub fn archive(&self, digest: &str) -> Result<ArchiveReader> {
         Ok(ArchiveReader::new(self.clone(), self.plan(digest)?))
     }
 
+    /// Resolve a release and write its archive to a new file.
     pub fn fetch(&self, reference: &Reference, output: impl AsRef<Path>) -> Result<Release> {
         let release = self.resolve(reference)?;
         self.fetch_release(&release, output)?;
@@ -908,20 +1072,33 @@ impl Registry {
     /// Fetch exactly the archive of a release that the caller has checked.
     pub fn fetch_release(&self, release: &Release, output: impl AsRef<Path>) -> Result<()> {
         let mut download = Download::new(output.as_ref())?;
-        io::copy(&mut self.archive(&release.artifact.sha256)?, &mut download)?;
+        let archive = at_path(&self.0.root, self.archive(&release.artifact.sha256))?;
+        self.observer()
+            .start(Step::Receiving, Some(release.artifact.bytes));
+        io::copy(&mut Observed::new(archive, self.observer()), &mut download)?;
         download.finish(release)
     }
 
     pub(crate) fn plan(&self, digest: &str) -> Result<Arc<Plan>> {
-        let key = digest.to_owned();
+        let path = self.archive_path(digest)?;
+        // Another process can replace or remove a layout.
+        let stamp = |metadata: fs::Metadata| Ok((metadata.modified()?, metadata.len()));
+        let (time, length) = match fs::metadata(&path).and_then(stamp) {
+            Ok(stamp) => stamp,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(Error::NotFound(digest.into()));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let key = (digest.to_owned(), time, length);
         if let Some(plan) = self.0.plans.get(&key) {
             return Ok(plan);
         }
-        let layout: Layout = read_json(&self.archive_path(digest)?, MAX_LAYOUT_BYTES)?;
+        let layout: Layout = read_json(&path, MAX_LAYOUT_BYTES)?;
         if layout.artifact.sha256 != digest {
             return Err(Error::Integrity("archive digest binding"));
         }
-        let plan = Arc::new(Plan::new(layout, self.0.maximum)?);
+        let plan = Arc::new(Plan::new(layout, self.0.settings.maximum)?);
         self.0.plans.insert(key, plan.clone(), plan.weight());
         Ok(plan)
     }
@@ -933,13 +1110,14 @@ impl Registry {
         self.0.sections.clear();
     }
 
-    pub(crate) fn section(
+    pub(crate) fn cached_section(
         &self,
         plan: &Plan,
         section: Section,
         start: u64,
     ) -> Result<Arc<Vec<u8>>> {
-        let key = (plan.layout.artifact.sha256.clone(), start);
+        let end = plan.end(section, start);
+        let key = (plan.layout.artifact.sha256.clone(), start, end);
         if let Some(bytes) = self.0.sections.get(&key) {
             return Ok(bytes);
         }
@@ -972,6 +1150,70 @@ impl Registry {
     }
 }
 
+impl Backend for Registry {
+    fn settings(&self) -> &Settings {
+        &self.0.settings
+    }
+
+    fn resolve(&self, reference: &Reference) -> Result<Release> {
+        at_path(&self.0.root, self.resolve(reference))
+    }
+
+    fn list(&self, query: &Query) -> Result<Page> {
+        at_path(&self.0.root, self.list(query))
+    }
+
+    fn layout(&self, release: &Release) -> Result<Layout> {
+        let plan = at_path(&self.0.root, self.plan(&release.artifact.sha256))?;
+        Ok(plan.layout.clone())
+    }
+
+    fn blob(&self, blob: &Blob) -> Result<Vec<u8>> {
+        at_path(&self.0.root, self.load_blob(blob))
+    }
+
+    fn publish_layout(
+        &self,
+        release: &Release,
+        layout: &Layout,
+        load: Load<'_>,
+    ) -> Result<Release> {
+        let reference = release.reference.parse()?;
+        let observed = |blob: &Blob| {
+            let data = load(blob)?;
+            self.observer().advance(blob.bytes);
+            Ok(data)
+        };
+        at_path(
+            &self.0.root,
+            self.receive(&reference, release, layout.clone(), observed),
+        )
+    }
+
+    fn publish_file(
+        &self,
+        reference: &Reference,
+        profile: Option<&str>,
+        path: &Path,
+        keys: &[SigningKey],
+    ) -> Result<Release> {
+        self.publish_file(reference, profile, path, keys)
+    }
+
+    fn fetch_release(&self, release: &Release, output: &Path) -> Result<()> {
+        self.fetch_release(release, output)
+    }
+
+    fn open_archive(&self, release: &Release) -> Result<Archive<'_>> {
+        let archive = at_path(&self.0.root, self.archive(&release.artifact.sha256))?;
+        Archive::new(archive)
+    }
+
+    fn is_local(&self) -> bool {
+        true
+    }
+}
+
 impl crate::layout::BlobSource for Registry {
     fn chunk(&self, blob: &Blob) -> Result<Vec<u8>> {
         self.load_blob(blob)
@@ -994,6 +1236,48 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Only archives can be published.
+pub(crate) fn directory(path: &Path) -> Error {
+    let path = path.display();
+    Error::Invalid(format!(
+        "{path} is a directory; make an archive of it first: sac pack {path} {path}.sac"
+    ))
+}
+
+/// Say which file an operating-system error is about.
+pub(crate) fn in_file(path: &Path, error: io::Error) -> Error {
+    Error::Io(name_path(path, error))
+}
+
+fn name_path(path: &Path, error: io::Error) -> io::Error {
+    let kind = error.kind();
+    let reason = match kind {
+        io::ErrorKind::NotFound => "no such file".into(),
+        io::ErrorKind::PermissionDenied => "permission denied".into(),
+        io::ErrorKind::StorageFull => "the disk is full".into(),
+        io::ErrorKind::ReadOnlyFilesystem => "the disk is read-only".into(),
+        _ => error.to_string(),
+    };
+    io::Error::new(kind, format!("{}: {reason}", path.display()))
+}
+
+/// Say where a bare operating-system error happened. Errors that name their
+/// file already stay as they are.
+pub(crate) fn at_path<T>(path: &Path, result: Result<T>) -> Result<T> {
+    result.map_err(|error| match error {
+        Error::Io(error) if error.raw_os_error().is_some() => in_file(path, error),
+        error => error,
+    })
+}
+
+/// A local file is in the way. This is not a conflict between releases.
+pub(crate) fn already_exists(path: &Path) -> Error {
+    Error::Io(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("{} already exists, and is never replaced", path.display()),
+    ))
 }
 
 /// Coordinates contain names that some filesystems reserve or alter, such as
@@ -1070,6 +1354,26 @@ pub(crate) fn read_json<T: DeserializeOwned>(path: &Path, maximum: u64) -> Resul
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+/// Reports every byte that is read.
+struct Observed<'a, R> {
+    inner: R,
+    observer: &'a dyn Observer,
+}
+
+impl<'a, R> Observed<'a, R> {
+    fn new(inner: R, observer: &'a dyn Observer) -> Self {
+        Self { inner, observer }
+    }
+}
+
+impl<R: Read> Read for Observed<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.inner.read(buffer)?;
+        self.observer.advance(count as u64);
+        Ok(count)
+    }
+}
+
 /// A new file that appears at its destination only after its exact digest has
 /// been verified.
 pub(crate) struct Download {
@@ -1082,10 +1386,13 @@ pub(crate) struct Download {
 impl Download {
     pub fn new(destination: &Path) -> Result<Self> {
         if fs::symlink_metadata(destination).is_ok() {
-            return Err(Error::Conflict(destination.display().to_string()));
+            return Err(already_exists(destination));
         }
+        let file = NamedTempFile::new_in(parent(destination));
         Ok(Self {
-            file: NamedTempFile::new_in(parent(destination))?,
+            // The temporary name that this error holds would only confuse.
+            file: file
+                .map_err(|error| in_file(parent(destination), io::Error::from(error.kind())))?,
             destination: destination.into(),
             digest: Sha256::new(),
             length: 0,
@@ -1121,7 +1428,10 @@ impl Download {
 
 impl Write for Download {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let count = self.file.write(bytes)?;
+        let count = self
+            .file
+            .write(bytes)
+            .map_err(|error| name_path(&self.destination, error))?;
         self.digest.update(&bytes[..count]);
         self.length += count as u64;
         Ok(count)
@@ -1136,4 +1446,163 @@ pub(crate) fn parent(path: &Path) -> &Path {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{fixture::Archive, layout::split_to};
+    use std::collections::HashMap;
+
+    /// Blobs and a layout as another version of this program might make them.
+    fn divide(
+        archive: &[u8],
+        artifact: &Artifact,
+        target: usize,
+    ) -> (Layout, HashMap<Blob, Vec<u8>>) {
+        let blobs = Mutex::new(HashMap::new());
+        let split = split_to(archive, archive.len() as u64, target, |_, blob, data| {
+            blobs.lock().unwrap().insert(blob.clone(), data.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        (
+            split.into_layout(artifact.clone()),
+            blobs.into_inner().unwrap(),
+        )
+    }
+
+    fn read(registry: &Registry, digest: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut archive = registry.archive(digest).unwrap();
+        archive.read_to_end(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn archives_that_another_version_divided_differently_stay_usable() {
+        let root = tempfile::tempdir().unwrap();
+        let bytes = Archive {
+            nodes: 3000,
+            ..Archive::default()
+        }
+        .build();
+        let own = Registry::create(root.path().join("own"), 1 << 30).unwrap();
+        let reference = "team/a@1".parse().unwrap();
+        let release = own.publish(&reference, None, &*bytes).unwrap();
+        let digest = &release.artifact.sha256;
+        let usual = own.plan(digest).unwrap().layout.clone();
+        let (layout, blobs) = divide(&bytes, &release.artifact, 40 << 10);
+        assert_ne!(layout, usual);
+
+        // A registry accepts such an upload, and stores it in its own way.
+        let other = Registry::create(root.path().join("other"), 1 << 30).unwrap();
+        let load = |blob: &Blob| blobs.get(blob).cloned().ok_or(Error::Missing(1));
+        let received = other
+            .receive(&reference, &release, layout.clone(), load)
+            .unwrap();
+        assert_eq!(received, release);
+        assert_eq!(other.plan(digest).unwrap().layout, usual);
+        assert!(read(&other, digest) == bytes);
+        // A layout must still describe the archive of its release.
+        let mut false_claim = (release.clone(), layout.clone());
+        false_claim.0.artifact.commit_id = "0".repeat(64);
+        false_claim.1.artifact.commit_id = "0".repeat(64);
+        let third = Registry::create(root.path().join("third"), 1 << 30).unwrap();
+        assert!(matches!(
+            third.receive(&reference, &false_claim.0, false_claim.1, load),
+            Err(Error::Integrity(_))
+        ));
+
+        // A directory that such a version wrote, read by a server with caches
+        // while another process publishes the same archive again.
+        for (blob, data) in &blobs {
+            own.store_blob(blob, data).unwrap();
+        }
+        let encoded = encode(&layout, MAX_LAYOUT_BYTES).unwrap();
+        fs::write(own.archive_path(digest).unwrap(), encoded).unwrap();
+        let server = Registry::open(root.path().join("own"), 1 << 30)
+            .unwrap()
+            .with_cache(64 << 20);
+        assert!(read(&server, digest) == bytes);
+        // Without cached sections, each read needs the blobs of its layout.
+        let plain = Registry::open(root.path().join("own"), 1 << 30).unwrap();
+        assert!(read(&plain, digest) == bytes);
+        own.publish(&reference, None, &*bytes).unwrap();
+        assert_eq!(own.plan(digest).unwrap().layout, usual);
+        assert!(read(&server, digest) == bytes);
+        // Collection now removes the blobs that only the old layout named.
+        let removed = own.collect(std::time::Duration::ZERO, false).unwrap();
+        assert!(removed.blobs > 0);
+        assert!(read(&server, digest) == bytes);
+        assert!(read(&plain, digest) == bytes);
+        assert!(server.verify().unwrap().problems.is_empty());
+        fs::remove_file(own.archive_path(digest).unwrap()).unwrap();
+        assert!(matches!(server.archive(digest), Err(Error::NotFound(_))));
+    }
+
+    /// A blob that cannot be replaced is fine if it is intact, and only then.
+    #[test]
+    fn an_intact_blob_that_cannot_be_replaced_is_installed_already() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = Registry::create(root.path().join("registry"), 1 << 30).unwrap();
+        let data = b"some bytes".to_vec();
+        let blob = Blob {
+            sha256: crate::sha256(&data),
+            bytes: data.len() as u64,
+        };
+        // Moving a file that has gone fails on every system.
+        let gone = || {
+            let file = NamedTempFile::new_in(registry.directory("staging")).unwrap();
+            let path = file.into_temp_path();
+            fs::remove_file(&path).unwrap();
+            path
+        };
+        assert!(registry.install_blob(&blob, gone()).is_err());
+        registry.store_blob(&blob, &data).unwrap();
+        registry.install_blob(&blob, gone()).unwrap();
+        fs::write(registry.blob_path(&blob.sha256).unwrap(), b"other data").unwrap();
+        assert!(registry.install_blob(&blob, gone()).is_err());
+    }
+
+    #[test]
+    fn receive_repairs_damaged_blob_on_published_release_and_missing_blobs_deduplicates() {
+        let root = tempfile::tempdir().unwrap();
+        let bytes = Archive {
+            nodes: 500,
+            ..Archive::default()
+        }
+        .build();
+        let registry = Registry::create(root.path().join("reg"), 1 << 30).unwrap();
+        let reference: Reference = "team/repair@1".parse().unwrap();
+        let release = registry.publish(&reference, None, &*bytes).unwrap();
+        let plan = registry.plan(&release.artifact.sha256).unwrap();
+        let layout = plan.layout.clone();
+        let first_blob = layout.blobs().into_iter().next().unwrap();
+        let good_bytes = registry.load_blob(&first_blob).unwrap();
+
+        // Corrupt the stored blob on disk, verify damage is detected, then
+        // verify `missing_blobs` deduplicates 50 identical entries to 1.
+        let blob_path = registry.blob_path(&first_blob.sha256).unwrap();
+        fs::write(&blob_path, b"corrupt").unwrap();
+        let repeated = vec![first_blob.clone(); 50];
+        let missing = registry.missing_blobs(repeated).unwrap();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0], first_blob);
+
+        // Re-receiving the exact published release + layout repairs and
+        // durably flushes the damaged blob on disk.
+        let repaired = registry
+            .receive(&reference, &release, layout, |blob| {
+                if *blob == first_blob {
+                    Ok(good_bytes.clone())
+                } else {
+                    Err(Error::Missing(1))
+                }
+            })
+            .unwrap();
+        assert_eq!(repaired, release);
+        assert!(registry.verify().unwrap().problems.is_empty());
+        assert_eq!(read(&registry, &release.artifact.sha256), bytes);
+    }
 }

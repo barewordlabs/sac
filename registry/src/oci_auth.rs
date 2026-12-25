@@ -11,11 +11,21 @@ use reqwest::{
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
-    io::Write as _,
+    io::{Read as _, Write as _},
+    net::IpAddr,
     path::PathBuf,
     process::{Command, Stdio},
     sync::Mutex,
+    time::{Duration, Instant},
 };
+use zeroize::{Zeroize as _, Zeroizing};
+
+/// Maximum stdout accepted from a Docker credential helper.
+const MAX_HELPER_BYTES: u64 = 64 << 10;
+/// Maximum size accepted for `~/.docker/config.json`.
+const MAX_DOCKER_CONFIG_BYTES: u64 = 1 << 20;
+/// Longest wait for a Docker credential helper process.
+const HELPER_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How a client proves its identity to an OCI registry.
 #[derive(Clone, Default)]
@@ -25,8 +35,27 @@ pub enum Credentials {
     Anonymous,
     /// Send this registry token as it is.
     Token(String),
-    /// Exchange a user name and a password or access token when asked.
-    Login { username: String, password: String },
+    /// Exchange a user name and a password or access token when the registry
+    /// asks.
+    Login {
+        /// The user, or the fixed name that a registry prescribes for tokens.
+        username: String,
+        /// The password or access token.
+        password: String,
+    },
+}
+
+impl Drop for Credentials {
+    fn drop(&mut self) {
+        match self {
+            Self::Anonymous => {}
+            Self::Token(token) => token.zeroize(),
+            Self::Login { username, password } => {
+                username.zeroize();
+                password.zeroize();
+            }
+        }
+    }
 }
 
 impl Credentials {
@@ -36,13 +65,15 @@ impl Credentials {
         let Some(path) = docker_configuration() else {
             return Ok(Self::Anonymous);
         };
-        let text = match std::fs::read(&path) {
-            Ok(text) => text,
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self::Anonymous);
             }
             Err(error) => return Err(error.into()),
         };
+        let mut text = Zeroizing::new(Vec::new());
+        crate::transfer::copy_bounded(file, &mut *text, MAX_DOCKER_CONFIG_BYTES)?;
         let configuration: DockerConfiguration = serde_json::from_slice(&text)
             .map_err(|_| Error::Invalid("the Docker configuration is not valid JSON".into()))?;
         configuration.find(host)
@@ -57,16 +88,29 @@ fn docker_configuration() -> Option<PathBuf> {
 }
 
 #[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 struct DockerConfiguration {
+    #[serde(default)]
     auths: BTreeMap<String, DockerEntry>,
+    #[serde(default)]
     creds_store: Option<String>,
+    #[serde(default)]
     cred_helpers: BTreeMap<String, String>,
 }
 
+impl Drop for DockerConfiguration {
+    fn drop(&mut self) {
+        for entry in self.auths.values_mut() {
+            if let Some(auth) = &mut entry.auth {
+                auth.zeroize();
+            }
+        }
+    }
+}
+
 #[derive(Default, Deserialize)]
-#[serde(default)]
 struct DockerEntry {
+    #[serde(default)]
     auth: Option<String>,
 }
 
@@ -75,6 +119,13 @@ struct DockerEntry {
 struct HelperReply {
     username: String,
     secret: String,
+}
+
+impl Drop for HelperReply {
+    fn drop(&mut self) {
+        self.username.zeroize();
+        self.secret.zeroize();
+    }
 }
 
 impl DockerConfiguration {
@@ -119,8 +170,8 @@ fn address_host(address: &str) -> &str {
 
 fn parse_basic(auth: &str) -> Result<Credentials> {
     let invalid = || Error::Invalid("a Docker login entry is damaged".into());
-    let text = decode_base64(auth).ok_or_else(invalid)?;
-    let text = String::from_utf8(text).map_err(|_| invalid())?;
+    let decoded = Zeroizing::new(decode_base64(auth).ok_or_else(invalid)?);
+    let text = std::str::from_utf8(&decoded).map_err(|_| invalid())?;
     let (username, password) = text.split_once(':').ok_or_else(invalid)?;
     Ok(Credentials::Login {
         username: username.into(),
@@ -177,11 +228,41 @@ fn ask_helper(name: &str, host: &str) -> Result<Option<Credentials>> {
         // The helper may exit before it reads the whole line.
         let _ = writeln!(input, "{host}");
     }
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
+    let stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || -> std::io::Result<Zeroizing<Vec<u8>>> {
+        let mut buf = Zeroizing::new(Vec::new());
+        if let Some(out) = stdout {
+            out.take(MAX_HELPER_BYTES + 1).read_to_end(&mut buf)?;
+        }
+        Ok(buf)
+    });
+    let deadline = Instant::now() + HELPER_TIMEOUT;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            return Err(Error::Invalid(format!(
+                "docker-credential-{name} timed out"
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let output = Zeroizing::new(
+        reader
+            .join()
+            .map_err(|_| Error::Invalid(format!("docker-credential-{name} reader failed")))??,
+    );
+    if output.len() as u64 > MAX_HELPER_BYTES {
+        return Err(Error::Limit("Docker credential helper output"));
+    }
+    if !status.success() {
         return Ok(None);
     }
-    let reply: HelperReply = serde_json::from_slice(&output.stdout)
+    let mut reply: HelperReply = serde_json::from_slice(&output)
         .map_err(|_| Error::Invalid(format!("docker-credential-{name} gave no login")))?;
     if reply.username == "<token>" {
         return Err(Error::Invalid(
@@ -189,8 +270,8 @@ fn ask_helper(name: &str, host: &str) -> Result<Option<Credentials>> {
         ));
     }
     Ok(Some(Credentials::Login {
-        username: reply.username,
-        password: reply.secret,
+        username: std::mem::take(&mut reply.username),
+        password: std::mem::take(&mut reply.secret),
     }))
 }
 
@@ -200,7 +281,7 @@ enum Challenge {
     Bearer(BTreeMap<String, String>),
 }
 
-/// Parse one `WWW-Authenticate` value.
+/// Parse one `WWW-Authenticate` value, including RFC 9110 quoted pairs.
 fn parse_challenge(value: &str) -> Option<Challenge> {
     let (scheme, mut rest) = value.trim().split_once(' ').unwrap_or((value.trim(), ""));
     if scheme.eq_ignore_ascii_case("basic") {
@@ -216,20 +297,33 @@ fn parse_challenge(value: &str) -> Option<Challenge> {
             return Some(Challenge::Bearer(parameters));
         }
         let (name, after) = rest.split_once('=')?;
-        let parameter;
-        if let Some(quoted) = after.strip_prefix('"') {
-            let end = quoted.find('"')?;
-            parameter = &quoted[..end];
-            rest = &quoted[end + 1..];
+        let value = if let Some(quoted) = after.strip_prefix('"') {
+            let mut decoded = String::new();
+            let mut escaped = false;
+            let mut closed_at = None;
+            for (index, ch) in quoted.char_indices() {
+                if escaped {
+                    decoded.push(ch);
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    closed_at = Some(index + 1);
+                    break;
+                } else {
+                    decoded.push(ch);
+                }
+            }
+            let end = closed_at?;
+            rest = &quoted[end..];
+            decoded
         } else {
             let end = after.find(',').unwrap_or(after.len());
-            parameter = &after[..end];
+            let plain = after[..end].trim().to_owned();
             rest = &after[end..];
-        }
-        parameters.insert(
-            name.trim().to_ascii_lowercase(),
-            parameter.trim().to_owned(),
-        );
+            plain
+        };
+        parameters.insert(name.trim().to_ascii_lowercase(), value);
     }
 }
 
@@ -245,15 +339,109 @@ enum Proof {
     Basic,
 }
 
+impl Drop for Proof {
+    fn drop(&mut self) {
+        if let Self::Bearer(token) = self {
+            token.zeroize();
+        }
+    }
+}
+
+/// Shared multi-tenant or public 2-label suffixes where sibling subdomains
+/// belong to independent tenants and must never share registry credentials.
+const SHARED_SUFFIXES: &[&str] = &[
+    "amazonaws.com",
+    "appspot.com",
+    "azurecr.io",
+    "cloudfront.net",
+    "co.jp",
+    "co.nz",
+    "co.uk",
+    "com.au",
+    "com.br",
+    "com.cn",
+    "gcr.io",
+    "github.io",
+    "googleapis.com",
+    "gov.uk",
+    "herokuapp.com",
+    "netlify.app",
+    "org.uk",
+    "pages.dev",
+    "pkg.dev",
+    "run.app",
+    "vercel.app",
+    "workers.dev",
+];
+
+fn normalize_host(url: &Url) -> Option<String> {
+    let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
+fn is_ip_host(host: &str) -> bool {
+    host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok()
+}
+
+/// Check whether `realm` is permitted for a token exchange initiated by
+/// `endpoint`, and whether `Credentials::Login` may be sent to `realm`.
+fn realm_permitted(endpoint: &Url, realm: &Url, sending_login: bool) -> bool {
+    let scheme_ok =
+        realm.scheme() == "https" || (endpoint.scheme() == "http" && is_protected(realm));
+    if !scheme_ok
+        || !realm.username().is_empty()
+        || realm.password().is_some()
+        || realm.fragment().is_some()
+    {
+        return false;
+    }
+    if !sending_login || realm.origin() == endpoint.origin() {
+        return true;
+    }
+    // Sending Basic credentials across origins is permitted only over HTTPS to
+    // the same host or a sibling subdomain under the same non-shared domain
+    // (e.g. registry-1.docker.io -> auth.docker.io, registry.gitlab.com -> gitlab.com).
+    if endpoint.scheme() != "https" || realm.scheme() != "https" {
+        return false;
+    }
+    let (Some(ep_host), Some(realm_host)) = (normalize_host(endpoint), normalize_host(realm))
+    else {
+        return false;
+    };
+    if is_ip_host(&ep_host) || is_ip_host(&realm_host) {
+        return false;
+    }
+    if ep_host == realm_host {
+        return true;
+    }
+    let ep_labels: Vec<&str> = ep_host.split('.').collect();
+    let realm_labels: Vec<&str> = realm_host.split('.').collect();
+    let common = ep_labels
+        .iter()
+        .rev()
+        .zip(realm_labels.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if common < 2 {
+        return false;
+    }
+    let suffix = ep_labels[ep_labels.len() - common..].join(".");
+    if common == 2 && SHARED_SUFFIXES.contains(&suffix.as_str()) {
+        return false;
+    }
+    true
+}
+
 /// Holds the proof that the registry last accepted.
 pub(crate) struct Session {
+    endpoint: Url,
     credentials: Credentials,
     scope: String,
     proof: Mutex<(u64, Option<Proof>)>,
 }
 
 impl Session {
-    pub fn new(credentials: Credentials, repository: &str) -> Result<Self> {
+    pub fn new(endpoint: Url, credentials: Credentials, repository: &str) -> Result<Self> {
         let proof = match &credentials {
             Credentials::Token(token) => {
                 valid_token(token)?;
@@ -262,6 +450,7 @@ impl Session {
             _ => None,
         };
         Ok(Self {
+            endpoint,
             credentials,
             scope: format!("repository:{repository}:pull,push"),
             proof: Mutex::new((0, proof)),
@@ -323,10 +512,11 @@ impl Session {
     }
 
     fn exchange(&self, http: &Client, parameters: &BTreeMap<String, String>) -> Result<String> {
+        let sending_login = matches!(self.credentials, Credentials::Login { .. });
         let realm = parameters
             .get("realm")
             .and_then(|realm| Url::parse(realm).ok())
-            .filter(|realm| is_protected(realm) && realm.username().is_empty())
+            .filter(|realm| realm_permitted(&self.endpoint, realm, sending_login))
             .ok_or(Error::Integrity("OCI token service address"))?;
         let mut url = realm;
         {
@@ -362,13 +552,18 @@ impl Session {
     }
 }
 
+#[cfg(fuzzing)]
+pub(crate) fn fuzz_challenge(text: &str) {
+    let _ = (parse_challenge(text), parse_basic(text), address_host(text));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn login(credentials: Credentials) -> Option<(String, String)> {
-        match credentials {
-            Credentials::Login { username, password } => Some((username, password)),
+        match &credentials {
+            Credentials::Login { username, password } => Some((username.clone(), password.clone())),
             _ => None,
         }
     }
@@ -387,6 +582,92 @@ mod tests {
         assert_eq!(parse_challenge("basic realm=\"x\""), Some(Challenge::Basic));
         assert_eq!(parse_challenge("Negotiate"), None);
         assert_eq!(parse_challenge("Bearer realm=\"open"), None);
+        let escaped =
+            parse_challenge(r#"Bearer realm="https://auth.example/t", error="bad \"tok\" \\""#);
+        let Some(Challenge::Bearer(parameters)) = escaped else {
+            panic!("expected quoted-pair bearer challenge");
+        };
+        assert_eq!(parameters["error"], r#"bad "tok" \"#);
+    }
+
+    #[test]
+    fn realm_policy_blocks_downgrades_userinfo_and_foreign_credential_leaks() {
+        let https_ghcr = Url::parse("https://ghcr.io/").unwrap();
+        let https_docker = Url::parse("https://registry-1.docker.io/").unwrap();
+        let https_gitlab = Url::parse("https://registry.gitlab.com/").unwrap();
+        let https_acr = Url::parse("https://team.azurecr.io/").unwrap();
+        let http_local = Url::parse("http://127.0.0.1:5000/").unwrap();
+
+        // Same origin & legitimate same-organization sibling domains pass.
+        assert!(realm_permitted(
+            &https_ghcr,
+            &Url::parse("https://ghcr.io/token").unwrap(),
+            true
+        ));
+        assert!(realm_permitted(
+            &https_docker,
+            &Url::parse("https://auth.docker.io/token").unwrap(),
+            true
+        ));
+        assert!(realm_permitted(
+            &https_gitlab,
+            &Url::parse("https://gitlab.com/jwt/auth").unwrap(),
+            true
+        ));
+        assert!(realm_permitted(
+            &https_acr,
+            &Url::parse("https://team.azurecr.io/oauth2/token").unwrap(),
+            true
+        ));
+        assert!(realm_permitted(
+            &http_local,
+            &Url::parse("http://127.0.0.1:5000/token").unwrap(),
+            true
+        ));
+
+        // HTTPS -> http:// loopback downgrade is always rejected.
+        assert!(!realm_permitted(
+            &https_ghcr,
+            &Url::parse("http://127.0.0.1:8080/token").unwrap(),
+            false
+        ));
+        assert!(!realm_permitted(
+            &https_ghcr,
+            &Url::parse("http://localhost/token").unwrap(),
+            true
+        ));
+        // Userinfo or password or fragment is always rejected.
+        assert!(!realm_permitted(
+            &https_ghcr,
+            &Url::parse("https://:pw@ghcr.io/token").unwrap(),
+            false
+        ));
+        assert!(!realm_permitted(
+            &https_ghcr,
+            &Url::parse("https://u@ghcr.io/token").unwrap(),
+            false
+        ));
+        assert!(!realm_permitted(
+            &https_ghcr,
+            &Url::parse("https://ghcr.io/token#frag").unwrap(),
+            false
+        ));
+        // Foreign domain or sibling multi-tenant host or other loopback port rejected when sending Login.
+        assert!(!realm_permitted(
+            &https_ghcr,
+            &Url::parse("https://evil.example/token").unwrap(),
+            true
+        ));
+        assert!(!realm_permitted(
+            &https_acr,
+            &Url::parse("https://evil.azurecr.io/token").unwrap(),
+            true
+        ));
+        assert!(!realm_permitted(
+            &http_local,
+            &Url::parse("http://127.0.0.1:9999/token").unwrap(),
+            true
+        ));
     }
 
     #[test]

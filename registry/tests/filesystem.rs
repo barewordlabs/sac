@@ -66,7 +66,7 @@ fn exact_downloads_share_blobs_across_versions() {
         assert!(fs::read(&destination).unwrap() == **bytes);
         assert!(matches!(
             reader.fetch(&reference(version), &destination),
-            Err(Error::Conflict(_))
+            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists
         ));
         let mut source = reader.archive(&release.artifact.sha256).unwrap();
         for start in [0, 100, 122, bytes.len() / 2 + 3, bytes.len() - 700] {
@@ -194,13 +194,13 @@ fn reading_never_creates_a_registry() {
     let path = root.path().join("registry");
     assert!(matches!(
         Registry::open(&path, DEFAULT_MAX_BYTES),
-        Err(Error::NotFound(_))
+        Err(Error::NoRegistry(_))
     ));
     assert!(!path.exists());
     fs::create_dir(&path).unwrap();
     assert!(matches!(
         Registry::open(&path, DEFAULT_MAX_BYTES),
-        Err(Error::NotFound(_))
+        Err(Error::NoRegistry(_))
     ));
     assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
     create(root.path());
@@ -418,6 +418,51 @@ fn deletion_reserves_the_name_and_collection_frees_the_space() {
 }
 
 #[test]
+fn republishing_a_deleted_signed_release_preserves_prior_signatures() {
+    use sac_registry::trust::{Policy, SigningKey};
+    let root = TempDir::new().unwrap();
+    let registry = create(root.path());
+    let key1 = SigningKey::generate().unwrap();
+    let key2 = SigningKey::generate().unwrap();
+    let pub1 = key1.public();
+    let pub2 = key2.public();
+    registry
+        .set_publishers(|policy| {
+            policy.allow("*".parse().unwrap(), [pub1, pub2]);
+            Ok(())
+        })
+        .unwrap();
+    let archive = titled("SignedDeleted");
+    let coordinate = reference("9");
+    let first = registry
+        .publish_signed(&coordinate, None, archive.as_slice(), &[key1])
+        .unwrap();
+    assert_eq!(first.signatures.len(), 1);
+    registry.delete(&coordinate).unwrap();
+    assert!(matches!(
+        registry.resolve(&coordinate),
+        Err(Error::Deleted(_))
+    ));
+    // Re-publish with a second key: must restore the release AND preserve key1's signature.
+    let restored = registry
+        .publish_signed(&coordinate, None, archive.as_slice(), &[key2])
+        .unwrap();
+    let signers = restored.signers().unwrap();
+    assert!(
+        signers.contains(&pub1),
+        "prior signature was lost on restore"
+    );
+    assert!(
+        signers.contains(&pub2),
+        "new signature was missing on restore"
+    );
+    assert_eq!(registry.resolve(&coordinate).unwrap(), restored);
+    // Trust policy requiring ONLY key1 still accepts the restored release.
+    let policy_k1 = Policy::for_keys([pub1]);
+    assert_eq!(policy_k1.check(&restored).unwrap(), Some(pub1));
+}
+
+#[test]
 fn a_new_writer_removes_what_an_interrupted_one_left() {
     let root = TempDir::new().unwrap();
     create(root.path());
@@ -534,4 +579,54 @@ fn version_1_registries_upgrade_in_place() {
             .all(|entry| entry.unwrap().file_name().len() == 2)
     );
     assert!(!upgrade(&path, DEFAULT_MAX_BYTES).unwrap().upgraded);
+}
+
+#[test]
+fn verify_reports_all_releases_sharing_a_damaged_blob_and_coordinates_with_collect() {
+    let root = TempDir::new().unwrap();
+    let registry = create(root.path());
+    let bytes = titled("Shared archive payload");
+    registry
+        .publish(&reference("1"), None, bytes.as_slice())
+        .unwrap();
+    registry
+        .publish(&reference("2"), None, bytes.as_slice())
+        .unwrap();
+
+    // Concurrent verify (read-only handle) and collect (exclusive lock) never race.
+    let ro = open(root.path());
+    let wr = create(root.path());
+    std::thread::scope(|scope| {
+        let v = scope.spawn(|| {
+            for _ in 0..8 {
+                assert!(ro.verify().unwrap().problems.is_empty());
+            }
+        });
+        let c = scope.spawn(|| {
+            for _ in 0..8 {
+                wr.collect(Duration::ZERO, false).unwrap();
+            }
+        });
+        v.join().unwrap();
+        c.join().unwrap();
+    });
+
+    // Corrupt one blob file and confirm verify names both affected releases.
+    let objects = root.path().join("registry/objects");
+    let blob_path = fs::read_dir(&objects)
+        .unwrap()
+        .flat_map(|e| fs::read_dir(e.unwrap().path()).unwrap())
+        .map(|e| e.unwrap().path())
+        .find(|p| p.is_file())
+        .expect("at least one stored blob");
+    let mut data = fs::read(&blob_path).unwrap();
+    data[0] ^= 0xff;
+    fs::write(&blob_path, &data).unwrap();
+    let report = ro.verify().unwrap();
+    assert_eq!(report.problems.len(), 1);
+    assert_eq!(report.problems[0].kind, "blob");
+    assert_eq!(
+        report.problems[0].releases,
+        [reference("1").to_string(), reference("2").to_string()]
+    );
 }

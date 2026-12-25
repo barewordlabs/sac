@@ -7,11 +7,14 @@ use axum::{
     middleware::{Next, from_fn},
     response::{IntoResponse, Response},
 };
-use common::{Archive, PROFILE, Server, blobs, create, damage, large, reference, titled};
+use common::{
+    Archive, PROFILE, Server, blobs, connect, connect_with, create, damage, fetch, large,
+    reference, titled,
+};
 use reqwest::blocking;
-use sac::v1::{PositionalStore, http::HttpLimits, http::HttpSource};
+use sac::v1::{PositionalStore, ReadAt, http::HttpLimits, http::HttpSource};
 use sac_registry::{
-    DEFAULT_MAX_BYTES, Error, Query, Registry, http,
+    DEFAULT_MAX_BYTES, Error, Observer, Query, Registry, Settings, Step,
     server::{self, Access},
 };
 use std::{
@@ -49,13 +52,13 @@ fn publication_sends_missing_blobs_and_downloads_are_exact() {
             next.run(request)
         }));
     let server = Server::start(app);
-    let client = http::Client::new(&server.url(), None).unwrap();
+    let client = connect(&server.url(), None);
     let first = large(0);
     let input = save(root.path(), "first.sac", &first);
     let publish = |version: &str, path: &Path| {
         let before = sent.load(Ordering::Relaxed);
         let release = client
-            .publish(&reference(version), Some(PROFILE), path, DEFAULT_MAX_BYTES)
+            .publish(&reference(version), Some(PROFILE), path, &[])
             .unwrap();
         (release, sent.load(Ordering::Relaxed) - before)
     };
@@ -70,25 +73,25 @@ fn publication_sends_missing_blobs_and_downloads_are_exact() {
     assert!(changed * 2 < initial, "{changed} of {initial} bytes");
     assert_eq!(registry.resolve(&reference("2")).unwrap(), edit);
     assert!(matches!(
-        client.publish(&reference("1"), None, &edited, DEFAULT_MAX_BYTES),
+        client.publish(&reference("1"), None, &edited, &[]),
         Err(Error::Conflict(_))
     ));
 
     let output = root.path().join("output.sac");
-    let pin = release.artifact.sha256.as_str();
-    let wrong_pin = edit.artifact.sha256.as_str();
     assert!(matches!(
-        client.fetch(&reference("1"), &output, DEFAULT_MAX_BYTES, Some(wrong_pin)),
-        Err(Error::Integrity(_))
-    ));
-    assert!(matches!(
-        client.fetch(&reference("1"), &output, 1000, None),
+        connect_with(
+            &server.url(),
+            None,
+            Settings {
+                maximum: 1000,
+                ..Settings::default()
+            }
+        )
+        .fetch(&release, &output),
         Err(Error::Limit(_))
     ));
     assert!(!output.exists());
-    client
-        .fetch(&reference("1"), &output, DEFAULT_MAX_BYTES, Some(pin))
-        .unwrap();
+    fetch(&client, &reference("1"), &output).unwrap();
     assert!(fs::read(&output).unwrap() == first);
 
     // A single request can also carry the whole archive.
@@ -185,7 +188,7 @@ fn archive_ranges_follow_their_conditions() {
     assert_eq!(read_payload(&store, 262_144, 256), vec![139; 256]);
 }
 
-fn read_payload(store: &PositionalStore<HttpSource>, offset: u64, length: usize) -> Vec<u8> {
+fn read_payload(store: &PositionalStore<impl ReadAt>, offset: u64, length: usize) -> Vec<u8> {
     use sac::resources::{ArchiveReader, Limits, path_from_str};
     let snapshot = store.reader().snapshot().unwrap();
     ArchiveReader::open(store, snapshot, Limits::default())
@@ -213,9 +216,9 @@ fn tokens_separate_readers_from_writers() {
     let private = guarded(false);
     let public = guarded(true);
     let attempt = |server: &Server, token, version: &str| {
-        let client = http::Client::new(&server.url(), token).unwrap();
+        let client = connect(&server.url(), token);
         let read = client.resolve(&reference("1")).is_ok();
-        let write = client.publish(&reference(version), None, &input, DEFAULT_MAX_BYTES);
+        let write = client.publish(&reference(version), None, &input, &[]);
         let denied = matches!(write, Err(Error::Denied(_)));
         assert!(write.is_ok() || denied, "{write:?}");
         (read, write.is_ok())
@@ -236,6 +239,9 @@ fn tokens_separate_readers_from_writers() {
         ("PUT", "/v1/releases/tests/investigation/9"),
         ("POST", "/v1/blobs/missing"),
         ("PUT", &format!("/v1/blobs/{}", "0".repeat(64))),
+        ("GET", &format!("/v1/blobs/{}", "0".repeat(64))),
+        ("GET", &format!("/v1/layouts/{}", "0".repeat(64))),
+        ("GET", "/metrics"),
         ("GET", &format!("/v1/archives/{}", "0".repeat(64))),
         ("HEAD", &format!("/v1/archives/{}", "0".repeat(64))),
     ] {
@@ -268,13 +274,36 @@ fn tokens_separate_readers_from_writers() {
         .unwrap();
     assert_eq!(health.status(), 200);
 
+    // Public reading does not show how the service is used.
+    let metrics = |server: &Server, token: Option<&str>| {
+        let mut request = http.get(format!("{}/metrics", server.url()));
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        request.send().unwrap()
+    };
+    assert_eq!(metrics(&public, None).status(), 401);
+    let _ = http
+        .get(format!("{}/no/such/{}", private.url(), "x".repeat(99)))
+        .send();
+    let text = metrics(&private, Some("reader")).text().unwrap();
+    for line in [
+        "sac_registry_requests_total{route=\"/healthz\",method=\"GET\",status=\"200\"} 1",
+        "sac_registry_requests_total{route=\"/v1/blobs/missing\",method=\"POST\",status=\"403\"} 2",
+        "sac_registry_requests_total{route=\"other\",method=\"GET\",status=\"404\"} 1",
+        "sac_registry_requests_active 1",
+    ] {
+        assert!(text.lines().any(|row| row == line), "{line}\n{text}");
+    }
+    assert!(!text.contains("xxx"));
+
     // Resource ranges work with a token, and only with one.
-    let client = http::Client::new(&private.url(), Some("reader")).unwrap();
+    let client = connect(&private.url(), Some("reader"));
     let release = client.resolve(&reference("1")).unwrap();
-    let store = client.open(&release).unwrap();
+    let store = client.read(&release).unwrap();
     assert_eq!(read_payload(&store, 1000, 8), vec![139; 8]);
-    let anonymous = http::Client::new(&private.url(), None).unwrap();
-    assert!(anonymous.open(&release).is_err());
+    let anonymous = connect(&private.url(), None);
+    assert!(anonymous.read(&release).is_err());
     assert!(
         HttpSource::open_with_token("http://192.0.2.1/x", HttpLimits::default(), Some("reader"))
             .is_err_and(|error| error.to_string().contains("HTTPS"))
@@ -308,9 +337,9 @@ fn unsafe_configurations_and_requests_are_refused() {
 
     let read_only = Server::registry(&reader, Access::default());
     let input = save(root.path(), "input.sac", &titled("Refused"));
-    let client = http::Client::new(&read_only.url(), None).unwrap();
+    let client = connect(&read_only.url(), None);
     assert!(matches!(
-        client.publish(&reference("1"), None, &input, DEFAULT_MAX_BYTES),
+        client.publish(&reference("1"), None, &input, &[]),
         Err(Error::Denied(_))
     ));
 
@@ -392,14 +421,12 @@ fn stalled_clients_do_not_block_others_and_are_closed() {
         .map(|_| open("GET /v1/releases HTTP/1.1\r\nHost:".into()))
         .collect();
     std::thread::sleep(Duration::from_millis(500));
-    let client = http::Client::new(&server.url(), None).unwrap();
+    let client = connect(&server.url(), None);
     let started = Instant::now();
     client.resolve(&reference("1")).unwrap();
     client.list(&Query::default()).unwrap();
     let small = save(root.path(), "small.sac", &titled("Small"));
-    client
-        .publish(&reference("2"), None, &small, DEFAULT_MAX_BYTES)
-        .unwrap();
+    client.publish(&reference("2"), None, &small, &[]).unwrap();
     assert!(started.elapsed() < Duration::from_secs(3));
 
     // The server closes connections that do not move.
@@ -454,11 +481,9 @@ fn interrupted_downloads_resume_and_temporary_failures_are_retried() {
             }
         }));
     let server = Server::start(app);
-    let client = http::Client::new(&server.url(), None).unwrap();
+    let client = connect(&server.url(), None);
     let output = root.path().join("output.sac");
-    client
-        .fetch(&reference("1"), &output, DEFAULT_MAX_BYTES, None)
-        .unwrap();
+    fetch(&client, &reference("1"), &output).unwrap();
     assert!(fs::read(&output).unwrap() == bytes);
     let ranges = ranges.lock().unwrap().clone();
     assert!(ranges.len() >= 3, "{ranges:?}");
@@ -472,9 +497,7 @@ fn interrupted_downloads_resume_and_temporary_failures_are_retried() {
         .collect();
     assert!(starts[0] > 0 && starts.is_sorted(), "{starts:?}");
     let input = save(root.path(), "input.sac", &titled("Retried"));
-    client
-        .publish(&reference("2"), None, &input, DEFAULT_MAX_BYTES)
-        .unwrap();
+    client.publish(&reference("2"), None, &input, &[]).unwrap();
 }
 
 #[test]
@@ -487,7 +510,7 @@ fn remote_publication_repairs_damaged_storage() {
         .publish(&reference("1"), None, bytes.as_slice())
         .unwrap();
     let server = Server::registry(&registry, Access::default());
-    let client = http::Client::new(&server.url(), None).unwrap();
+    let client = connect(&server.url(), None);
     let layout = root
         .path()
         .join("registry/archives")
@@ -501,7 +524,7 @@ fn remote_publication_repairs_damaged_storage() {
         fs::write(&layout, b"{}").unwrap();
         assert!(!registry.verify().unwrap().problems.is_empty());
         client
-            .publish(&reference(version), None, &input, DEFAULT_MAX_BYTES)
+            .publish(&reference(version), None, &input, &[])
             .unwrap();
         assert!(registry.verify().unwrap().problems.is_empty());
         assert_eq!(blobs(root.path()), stored);
@@ -522,13 +545,9 @@ fn a_damaged_blob_never_reaches_a_client() {
     let url = format!("{}/v1/archives/{}", server.url(), release.artifact.sha256);
     let response = blocking::get(url).unwrap();
     assert!(response.bytes().is_err());
-    let client = http::Client::new(&server.url(), None).unwrap();
+    let client = connect(&server.url(), None);
     let output = root.path().join("output.sac");
-    assert!(
-        client
-            .fetch(&reference("1"), &output, DEFAULT_MAX_BYTES, None)
-            .is_err()
-    );
+    assert!(fetch(&client, &reference("1"), &output).is_err());
     assert!(!output.exists());
 }
 
@@ -554,4 +573,78 @@ fn shutdown_finishes_active_requests() {
     drop(server);
     assert!(download.join().unwrap() == bytes);
     assert!(TcpStream::connect(address).is_err());
+}
+
+/// Adds up the bytes that every step reports.
+#[derive(Default)]
+struct Steps(Mutex<Vec<(Step, Option<u64>, u64)>>);
+
+impl Observer for Steps {
+    fn start(&self, step: Step, total: Option<u64>) {
+        self.0.lock().unwrap().push((step, total, 0));
+    }
+    fn advance(&self, bytes: u64) {
+        self.0.lock().unwrap().last_mut().unwrap().2 += bytes;
+    }
+}
+
+impl Steps {
+    /// The finished steps, after checking that each one reached its total. The
+    /// framing of an archive is not reported.
+    fn take(&self) -> Vec<Step> {
+        let steps = std::mem::take(&mut *self.0.lock().unwrap());
+        for (step, total, done) in &steps {
+            let total = total.unwrap_or(0);
+            let framing = if *step == Step::Checking {
+                total / 100
+            } else {
+                0
+            };
+            assert!(
+                (total - framing..=total).contains(done),
+                "{step:?} {done} of {total}"
+            );
+        }
+        steps.into_iter().map(|(step, ..)| step).collect()
+    }
+}
+
+#[test]
+fn observers_follow_every_byte_of_long_operations() {
+    let root = TempDir::new().unwrap();
+    let steps = Arc::new(Steps::default());
+    let bytes = large(0);
+    let input = save(root.path(), "input.sac", &bytes);
+    let registry = create(root.path());
+    let server = Server::registry(&registry, Access::default());
+    let settings = Settings {
+        observer: steps.clone(),
+        ..Settings::default()
+    };
+    let client = connect_with(&server.url(), None, settings);
+    let publish = |version: &str| {
+        client
+            .publish(&reference(version), None, &input, &[])
+            .unwrap();
+        steps.take()
+    };
+    let first = publish("1");
+    assert!(
+        first.starts_with(&[Step::Checking, Step::Sending]),
+        "{first:?}"
+    );
+    // The server has all data of the second one, so nothing is sent.
+    assert!(!publish("2").contains(&Step::Sending));
+    let output = root.path().join("output.sac");
+    fetch(&client, &reference("1"), &output).unwrap();
+    assert_eq!(steps.take(), [Step::Receiving]);
+    assert!(fs::read(&output).unwrap() == bytes);
+
+    let registry = registry.with_observer(steps.clone());
+    registry
+        .fetch(&reference("1"), root.path().join("local.sac"))
+        .unwrap();
+    assert_eq!(steps.take(), [Step::Receiving]);
+    assert!(registry.verify().unwrap().problems.is_empty());
+    assert_eq!(steps.take(), [Step::Checking]);
 }

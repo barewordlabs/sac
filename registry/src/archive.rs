@@ -2,6 +2,7 @@
 use crate::{
     Annotation, Artifact, Error, MAX_FRAMES, Profile, Registry, Result,
     layout::{Blob, Kind, Layout, Plan, Section, split},
+    transfer::parallel,
 };
 use sac::{
     NativeReader, ObjectRef,
@@ -11,7 +12,7 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::{self, BufReader, Read, Seek, SeekFrom},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
 };
 
 fn limits() -> Limits {
@@ -112,9 +113,18 @@ fn verify_all_frames(file: &File, length: u64) -> Result<()> {
     let mut offset = first;
     let mut frame = Vec::new();
     while offset < end {
+        if end - offset < wire::FRAME as u64 {
+            return Err(Error::Integrity("frame overlaps SAC trailer"));
+        }
         frame.resize(wire::FRAME, 0);
         input.read_exact(&mut frame)?;
         let span = wire::frame_span(&frame)?;
+        if offset
+            .checked_add(span as u64)
+            .is_none_or(|next| next > end)
+        {
+            return Err(Error::Integrity("frame overlaps SAC trailer"));
+        }
         frame.resize(span, 0);
         input.read_exact(&mut frame[wire::FRAME..])?;
         let reference = ObjectRef {
@@ -155,16 +165,26 @@ pub(crate) fn admit(
     let file = open()?;
     let length = file.metadata()?.len();
     if length > maximum {
-        return Err(Error::Limit("artifact length"));
+        return Err(Error::Limit("archive size (see --max-bytes)"));
     }
     if length < (wire::PREAMBLE_SIZE + wire::TRAILER_SIZE) as u64 {
-        return Err(Error::Invalid("truncated sealed SAC1 archive".into()));
+        return Err(Error::Invalid(
+            "this is not a SAC archive: it is too short".into(),
+        ));
     }
     // Reject live files before opening a reader, which would register a lease.
     let mut preamble = [0; wire::PREAMBLE_SIZE];
     (&file).read_exact(&mut preamble)?;
-    if wire::Preamble::decode(&preamble)?.policy != wire::LocatorPolicy::Sealed {
-        return Err(Error::Invalid("publish a sealed SAC1 archive".into()));
+    let Ok(preamble) = wire::Preamble::decode(&preamble) else {
+        return Err(Error::Invalid(
+            "this is not a SAC archive; publish a directory, or an archive that `sac pack` made"
+                .into(),
+        ));
+    };
+    if preamble.policy != wire::LocatorPolicy::Sealed {
+        return Err(Error::Invalid(
+            "this is a live archive, which can still change; publish a sealed copy that `sac compact` makes".into(),
+        ));
     }
     let limits = &limits();
     let source = &NativeReader::open_file(file)?;
@@ -174,7 +194,8 @@ pub(crate) fn admit(
     let (split, objects) = std::thread::scope(|scope| {
         let checks = (check == Check::Full).then(|| {
             let threads = std::thread::available_parallelism().map_or(1, |count| count.get());
-            let objects = scope.spawn(move || source.validate_sealed(limits, threads.min(12)));
+            let objects =
+                scope.spawn(move || source.validate_sealed(limits, threads.min(12), &|_| ()));
             let namespace = scope.spawn(|| -> Result<()> {
                 let source = NativeReader::open_file(content)?;
                 sac::resources::ArchiveReader::open(&source, description.snapshot, limits.clone())?
@@ -190,8 +211,8 @@ pub(crate) fn admit(
         });
         (split, objects)
     });
-    let frames = split.as_ref().ok().map(|split| split.frames);
-    if objects.is_some_and(|objects| objects.is_none() || objects != frames) {
+    let split = split?;
+    if objects.is_some_and(|objects| objects != Some(split.frames)) {
         // The fast checks say only that something is unusual. These decide,
         // and their errors name the problem.
         source.validate_with_limits(limits)?;
@@ -199,7 +220,6 @@ pub(crate) fn admit(
             .verify_commit(description.commit)?;
         verify_all_frames(&input, length)?;
     }
-    let split = split?;
     let artifact = Artifact {
         sha256: split.sha256.clone(),
         bytes: split.bytes,
@@ -213,59 +233,145 @@ pub(crate) fn admit(
     Ok(layout)
 }
 
-/// Random access to one stored archive. Every stored blob is checked against
-/// its SHA-256 digest before any of its bytes are returned.
-pub struct ArchiveReader {
-    registry: Registry,
+/// Supplies restored parts of archives.
+pub(crate) trait Sections: Send + Sync {
+    /// How many parts to ask for at the same time.
+    const PARALLEL: usize;
+
+    fn section(&self, plan: &Plan, section: Section, start: u64) -> Result<Arc<Vec<u8>>>;
+}
+
+impl Sections for Registry {
+    const PARALLEL: usize = 1;
+
+    fn section(&self, plan: &Plan, section: Section, start: u64) -> Result<Arc<Vec<u8>>> {
+        self.cached_section(plan, section, start)
+    }
+}
+
+/// Random access to an archive that is restored part by part. It keeps the
+/// part that it used last.
+pub(crate) struct Assembly<S> {
+    source: S,
     plan: Arc<Plan>,
-    position: u64,
     current: Mutex<Option<(u64, Arc<Vec<u8>>)>>,
+}
+
+impl<S: Sections> Assembly<S> {
+    pub fn new(source: S, plan: Arc<Plan>) -> Self {
+        Self {
+            source,
+            plan,
+            current: Mutex::new(None),
+        }
+    }
+
+    fn load(&self, section: Section, start: u64) -> Result<Arc<Vec<u8>>> {
+        let current = || self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((held, bytes)) = &*current()
+            && *held == start
+        {
+            return Ok(bytes.clone());
+        }
+        let bytes = self.source.section(&self.plan, section, start)?;
+        *current() = Some((start, bytes.clone()));
+        Ok(bytes)
+    }
+
+    /// Up to `output.len()` bytes from one part. Zero means the end.
+    fn read_some(&self, offset: u64, output: &mut [u8]) -> Result<usize> {
+        let Some((section, start)) = self.plan.locate(offset) else {
+            return Ok(0);
+        };
+        let bytes = self.load(section, start)?;
+        let bytes = &bytes[(offset - start) as usize..];
+        let count = bytes.len().min(output.len());
+        output[..count].copy_from_slice(&bytes[..count]);
+        Ok(count)
+    }
+
+    pub fn read(&self, offset: u64, output: &mut [u8]) -> Result<()> {
+        let end = offset
+            .checked_add(output.len() as u64)
+            .filter(|end| *end <= self.plan.len())
+            .ok_or(Error::Integrity("archive range"))?;
+        // Sources at a distance answer several requests at the same time.
+        let mut parts = Vec::new();
+        let mut position = offset;
+        while S::PARALLEL > 1 && position < end {
+            let Some((section, start)) = self.plan.locate(position) else {
+                break;
+            };
+            parts.push((section, start, OnceLock::new()));
+            position = self.plan.end(section, start);
+        }
+        parallel(&parts, S::PARALLEL, |(section, start, bytes)| {
+            let _ = bytes.set(self.load(*section, *start)?);
+            Ok(())
+        })?;
+        let mut done = 0;
+        for (_, start, bytes) in &parts {
+            let bytes = bytes.get().ok_or(Error::Integrity("archive range"))?;
+            let bytes = &bytes[(offset + done as u64 - start) as usize..];
+            let count = bytes.len().min(output.len() - done);
+            output[done..done + count].copy_from_slice(&bytes[..count]);
+            done += count;
+        }
+        // Keep the last part, where a sequential reader continues.
+        if let Some((_, start, bytes)) = parts.last_mut()
+            && let Some(bytes) = bytes.take()
+        {
+            let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+            *current = Some((*start, bytes));
+        }
+        while done < output.len() {
+            let count = self.read_some(offset + done as u64, &mut output[done..])?;
+            if count == 0 {
+                return Err(Error::Integrity("archive range"));
+            }
+            done += count;
+        }
+        Ok(())
+    }
+}
+
+impl<S: Sections> sac::v1::ReadAt for Assembly<S> {
+    fn len(&self) -> sac::Result<u64> {
+        Ok(self.plan.len())
+    }
+
+    fn read_exact_at(&self, offset: u64, bytes: &mut [u8]) -> sac::Result<()> {
+        self.read(offset, bytes)
+            .map_err(|error| sac::Error::Io(io::Error::other(error)))
+    }
+}
+
+/// Random access to one archive in a registry directory. Every stored blob is
+/// checked against its SHA-256 digest before any of its bytes are returned.
+pub struct ArchiveReader {
+    archive: Assembly<Registry>,
+    position: u64,
 }
 
 impl ArchiveReader {
     pub(crate) fn new(registry: Registry, plan: Arc<Plan>) -> Self {
         Self {
-            registry,
-            plan,
+            archive: Assembly::new(registry, plan),
             position: 0,
-            current: Mutex::new(None),
         }
     }
 
+    /// What the archive is.
     pub fn artifact(&self) -> &Artifact {
-        &self.plan.layout.artifact
-    }
-
-    /// Bytes from `offset` to the end of the stored section that holds it.
-    fn read_section<T>(&self, offset: u64, read: impl FnOnce(&[u8]) -> T) -> Result<Option<T>> {
-        let Some((section, start)) = self.plan.locate(offset) else {
-            return Ok(None);
-        };
-        let mut current = self
-            .current
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if current.as_ref().is_none_or(|(held, _)| *held != start) {
-            *current = Some((start, self.registry.section(&self.plan, section, start)?));
-        }
-        let (_, bytes) = current.as_ref().expect("section was just loaded");
-        Ok(Some(read(&bytes[(offset - start) as usize..])))
-    }
-
-    fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<usize> {
-        let copied = self.read_section(offset, |bytes| {
-            let count = bytes.len().min(output.len());
-            output[..count].copy_from_slice(&bytes[..count]);
-            count
-        })?;
-        Ok(copied.unwrap_or(0))
+        &self.archive.plan.layout.artifact
     }
 }
 
 impl Read for ArchiveReader {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         let count = self
-            .read_at(self.position, output)
+            .archive
+            .read_some(self.position, output)
             .map_err(io::Error::other)?;
         self.position += count as u64;
         Ok(count)
@@ -276,7 +382,7 @@ impl Seek for ArchiveReader {
     fn seek(&mut self, target: SeekFrom) -> io::Result<u64> {
         let position = match target {
             SeekFrom::Start(value) => Some(value),
-            SeekFrom::End(value) => self.plan.len().checked_add_signed(value),
+            SeekFrom::End(value) => self.archive.plan.len().checked_add_signed(value),
             SeekFrom::Current(value) => self.position.checked_add_signed(value),
         };
         self.position = position.ok_or_else(|| {
@@ -288,21 +394,11 @@ impl Seek for ArchiveReader {
 
 impl sac::v1::ReadAt for ArchiveReader {
     fn len(&self) -> sac::Result<u64> {
-        Ok(self.plan.len())
+        self.archive.len()
     }
 
     fn read_exact_at(&self, offset: u64, bytes: &mut [u8]) -> sac::Result<()> {
-        let mut done = 0;
-        while done < bytes.len() {
-            let count = self
-                .read_at(offset + done as u64, &mut bytes[done..])
-                .map_err(|error| sac::Error::Io(io::Error::other(error)))?;
-            if count == 0 {
-                return Err(sac::Error::Corrupt("short positional read".into()));
-            }
-            done += count;
-        }
-        Ok(())
+        self.archive.read_exact_at(offset, bytes)
     }
 }
 

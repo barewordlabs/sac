@@ -6,9 +6,9 @@ use axum::{
     http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use common::{PROFILE, Server, blobs, create, damage, large, titled};
+use common::{PROFILE, Server, blobs, connect, create, damage, fetch, large, titled};
 use sac_registry::{
-    Annotation, DEFAULT_MAX_BYTES, Error, Query, Reference, Release, http,
+    Annotation, Connection, Error, Query, Reference, Release,
     server::Access,
     trust::{Policy, SigningKey},
 };
@@ -53,13 +53,12 @@ fn a_write_token_does_not_give_away_names() {
         ..Access::default()
     };
     let server = Server::registry(&registry, access);
-    let client = http::Client::new(&server.url(), Some("writer")).unwrap();
+    let client = connect(&server.url(), Some("writer"));
     let bytes = titled("Owned");
     let input = save(root.path(), "input.sac", &bytes);
     let publish = |reference: &str, keys: &[&SigningKey]| {
         let keys: Vec<_> = keys.iter().map(|key| clone(key)).collect();
-        let remote =
-            client.publish_signed(&name(reference), None, &input, DEFAULT_MAX_BYTES, &keys);
+        let remote = client.publish(&name(reference), None, &input, &keys);
         let local = registry.publish_signed(&name(reference), None, bytes.as_slice(), &keys);
         assert_eq!(remote.is_ok(), local.is_ok(), "{reference}");
         remote
@@ -112,10 +111,10 @@ fn signatures_accumulate_and_repairs_need_none() {
     let bytes = large(0);
     let input = save(root.path(), "input.sac", &bytes);
     let server = Server::registry(&registry, Access::default());
-    let client = http::Client::new(&server.url(), None).unwrap();
+    let client = connect(&server.url(), None);
     let (first, second, third) = (key(), key(), key());
     let reference = name("team/a@1");
-    let sign = |keys| client.publish_signed(&reference, None, &input, DEFAULT_MAX_BYTES, keys);
+    let sign = |keys| client.publish(&reference, None, &input, keys);
     assert!(sign(&[]).unwrap().signatures.is_empty());
     sign(std::slice::from_ref(&first)).unwrap();
     let both = registry
@@ -132,7 +131,7 @@ fn signatures_accumulate_and_repairs_need_none() {
     );
     // The same archive for another profile is another release.
     for result in [
-        client.publish(&reference, Some(PROFILE), &input, DEFAULT_MAX_BYTES),
+        client.publish(&reference, Some(PROFILE), &input, &[]),
         registry.publish(&reference, Some(PROFILE), bytes.as_slice()),
     ] {
         let error = result.unwrap_err().to_string();
@@ -167,14 +166,14 @@ fn signatures_accumulate_and_repairs_need_none() {
 }
 
 /// A service that answers every request with these two values.
-fn hostile(release: &Release, archive: &[u8]) -> (Server, http::Client) {
+fn hostile(release: &Release, archive: &[u8]) -> (Server, Connection) {
     let state = Arc::new((serde_json::to_vec(release).unwrap(), archive.to_vec()));
     let app = axum::Router::new().fallback(move |request: Request| {
         let state = state.clone();
         async move { answer(&state.0, &state.1, &request) }
     });
     let server = Server::start(app);
-    let client = http::Client::new(&server.url(), None).unwrap();
+    let client = connect(&server.url(), None);
     (server, client)
 }
 
@@ -243,7 +242,7 @@ fn a_hostile_service_cannot_pass_off_other_archives() {
     let attempt = |release: &Release, archive: &[u8]| {
         let (_server, client) = hostile(release, archive);
         let client = client.with_trust(trust());
-        let result = client.fetch(&reference, &output, DEFAULT_MAX_BYTES, None);
+        let result = fetch(&client, &reference, &output);
         let page = client.list(&Query::default()).unwrap();
         (result, page.releases.len(), page.untrusted.len())
     };
@@ -292,13 +291,30 @@ fn a_hostile_service_cannot_pass_off_other_archives() {
         assert!(!output.exists(), "{case}");
     }
 
+    // A record from elsewhere, such as a file, gets no further than one that
+    // this connection resolved.
+    let (_server, client) = hostile(&resigned, &old_bytes);
+    let client = client.with_trust(trust());
+    for release in [&resigned, &claimed, &stripped] {
+        let refused = |result: Result<(), Error>| {
+            assert!(
+                matches!(result, Err(Error::Untrusted(_) | Error::Integrity(_))),
+                "{result:?}"
+            );
+        };
+        refused(client.fetch(release, &output));
+        refused(client.read(release).map(|_| ()));
+        refused(client.read_all(release).map(|_| ()));
+        assert!(!output.exists());
+    }
+
     // An honest record in front of another archive.
     let (result, ..) = attempt(&new, &old_bytes);
     assert!(result.is_err());
     assert!(!output.exists());
     let (_server, client) = hostile(&new, &old_bytes);
-    let opened = client.with_trust(trust()).open(&new);
-    assert!(matches!(opened, Err(Error::Integrity(_))));
+    let opened = client.with_trust(trust());
+    assert!(matches!(opened.read(&new), Err(Error::Integrity(_))));
 
     // A policy is what makes the difference: without one, a reader accepts
     // any consistent record, although never a false signature.

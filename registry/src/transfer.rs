@@ -51,6 +51,9 @@ pub(crate) fn copy_bounded(input: impl Read, output: &mut impl Write, maximum: u
     })
 }
 
+/// Requests that one transfer keeps in flight.
+pub(crate) const CONNECTIONS: usize = 8;
+
 /// Threads for work on many blobs. More would mostly wait for the filesystem.
 pub(crate) const WORKERS: usize = 8;
 

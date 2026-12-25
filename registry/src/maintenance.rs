@@ -17,10 +17,15 @@ use std::{
 /// What `Registry::collect` removed, or would remove in a dry run.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct Collection {
+    /// Whether this only counts what a collection would remove.
     pub dry_run: bool,
+    /// Layouts of archives that no release names.
     pub archives: u64,
+    /// Blobs that no archive needs.
     pub blobs: u64,
+    /// Staging files that interrupted writers left behind.
     pub abandoned_files: u64,
+    /// Size of everything counted above.
     pub bytes: u64,
 }
 
@@ -29,20 +34,30 @@ pub struct Collection {
 pub struct Problem {
     /// `release`, `signature`, `publisher`, `archive` or `blob`.
     pub kind: &'static str,
+    /// The release, archive or blob that is affected.
     pub id: String,
+    /// What is wrong.
     pub detail: String,
     /// Live releases that this problem affects.
     pub releases: Vec<String>,
 }
 
+/// What [`Registry::verify`](crate::Registry::verify) found.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct Verification {
+    /// Releases that were checked.
     pub releases: u64,
+    /// Those that carry at least one valid signature.
     pub signed_releases: u64,
+    /// Names that stay reserved for a deleted release.
     pub deleted_releases: u64,
+    /// Distinct archives of the releases.
     pub archives: u64,
+    /// Distinct blobs of these archives.
     pub blobs: u64,
+    /// Size of these blobs.
     pub bytes: u64,
+    /// Everything that could not be confirmed. Empty means intact.
     pub problems: Vec<Problem>,
 }
 
@@ -98,7 +113,7 @@ impl Registry {
             }
             let layout: Layout = read_json(&path, MAX_LAYOUT_BYTES)?;
             layout.validate(u64::MAX)?;
-            kept.extend(layout.blobs().map(|blob| blob.sha256));
+            kept.extend(layout.blobs().into_iter().map(|blob| blob.sha256));
         }
         let mut report = Collection {
             dry_run,
@@ -129,6 +144,7 @@ impl Registry {
     /// Check every release record, layout and referenced blob. Publishing the
     /// same archive again replaces damaged and missing blobs.
     pub fn verify(&self) -> Result<Verification> {
+        let _guard = self.share_read()?;
         let mut report = Verification::default();
         let mut problems = BTreeSet::new();
         let policy = self.publishers()?;
@@ -171,7 +187,8 @@ impl Registry {
             }
             Ok(())
         })?;
-        let mut blobs: BTreeMap<Blob, Vec<String>> = BTreeMap::new();
+        let mut archive_releases: Vec<Vec<String>> = Vec::new();
+        let mut blobs: BTreeMap<Blob, Vec<usize>> = BTreeMap::new();
         for (digest, users) in archives {
             let releases: Vec<_> = users.iter().map(|(name, _)| name.clone()).collect();
             let checked = read_json::<Layout>(&self.archive_path(&digest)?, MAX_LAYOUT_BYTES)
@@ -186,8 +203,10 @@ impl Registry {
             match checked {
                 Ok(plan) => {
                     report.archives += 1;
-                    for blob in plan.layout.unique_blobs() {
-                        blobs.entry(blob).or_default().extend(releases.clone());
+                    let archive_idx = archive_releases.len();
+                    archive_releases.push(releases);
+                    for blob in plan.layout.blobs() {
+                        blobs.entry(blob).or_default().push(archive_idx);
                     }
                 }
                 Err(error) => {
@@ -203,9 +222,15 @@ impl Registry {
         let blobs: Vec<_> = blobs.into_iter().collect();
         report.blobs = blobs.len() as u64;
         report.bytes = blobs.iter().map(|(blob, _)| blob.bytes).sum();
+        self.observer()
+            .start(crate::Step::Checking, Some(report.bytes));
         let damaged = Mutex::new(problems);
-        parallel(&blobs, 8, |(blob, releases)| {
+        parallel(&blobs, 8, |(blob, archive_indices)| {
             if let Err(error) = self.load_blob(blob) {
+                let releases: Vec<String> = archive_indices
+                    .iter()
+                    .flat_map(|&idx| archive_releases[idx].iter().cloned())
+                    .collect();
                 let mut problems = damaged
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -216,9 +241,10 @@ impl Registry {
                         Error::Missing(_) => "the blob is missing".into(),
                         error => error.to_string(),
                     },
-                    releases: releases.clone(),
+                    releases,
                 });
             }
+            self.observer().advance(blob.bytes);
             Ok(())
         })?;
         report.problems = damaged
