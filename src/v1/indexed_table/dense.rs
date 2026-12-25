@@ -193,7 +193,7 @@ impl Dense {
         let mut budget = Budget::new(limits.clone());
         budget.depth(2)?;
         let mut shard_work = ShardWorkspace::default();
-        let mut decoded = Vec::new();
+        let mut decoded = [0u8; MAX_BLOCK];
         for region in self.regions(ROWS_PER_SHARD, 0..self.count, selection) {
             let (shard, selected) = match region {
                 Region::Miss(key) => {
@@ -263,6 +263,117 @@ impl Dense {
                     Selection::Keys(keys) => keys.iter().copied().try_for_each(&mut deliver)?,
                     Selection::All(_) => (first..first + block_rows as u64)
                         .try_for_each(|key| deliver(key as u32))?,
+                    Selection::Range { start, end, .. } => {
+                        let lo = first.max(u64::from(start));
+                        let hi = (first + block_rows as u64 - 1).min(u64::from(end));
+                        if lo <= hi {
+                            (lo..=hi).try_for_each(|key| deliver(key as u32))?;
+                        }
+                    }
+                }
+            }
+            budget.time()?;
+        }
+        budget.time()
+    }
+
+    pub(super) fn traverse_store<S: ObjectStore + ?Sized>(
+        self,
+        store: &S,
+        root: &super::super::profiles::ProfileRoot,
+        selection: Selection<'_>,
+        limits: &Limits,
+        mut visit: impl FnMut(u32, Option<&[u8]>) -> Result<()>,
+    ) -> Result<()> {
+        let mut budget = Budget::new(limits.clone());
+        budget.depth(2)?;
+        let mut decoded = [0u8; MAX_BLOCK];
+        for region in self.regions(ROWS_PER_SHARD, 0..self.count, selection) {
+            let (shard, selected) = match region {
+                Region::Miss(key) => {
+                    budget.entry(0)?;
+                    visit(key, None)?;
+                    continue;
+                }
+                Region::Values(shard, selected) => (shard, selected),
+            };
+            let shard_rows = self.rows(shard, ROWS_PER_SHARD);
+            let blocks = shard_rows.div_ceil(ROWS_PER_BLOCK);
+            let details = &root.payload()[PREFIX + shard * SHARD_INFO..][..SHARD_INFO];
+            let slab_len = read_u32(details) as usize;
+            let dir_len = blocks * DIRECTORY_ENTRY;
+            budget.edge()?;
+            budget.edge()?;
+            let dir_obj = budget.get(store, root.children()[2 * shard])?;
+            let slab_obj = budget.get(store, root.children()[2 * shard + 1])?;
+            if (
+                dir_obj.kind,
+                dir_obj.version,
+                dir_obj.children.len(),
+                dir_obj.bytes.len(),
+            ) != (7, 1, 0, dir_len)
+                || (
+                    slab_obj.kind,
+                    slab_obj.version,
+                    slab_obj.children.len(),
+                    slab_obj.bytes.len(),
+                ) != (7, 1, 0, slab_len)
+            {
+                return Err(corrupt("dense table byte leaf"));
+            }
+            let directory = dir_obj.bytes.as_slice();
+            let slab = slab_obj.bytes.as_slice();
+            if digest(directory) != details[4..] {
+                return Err(corrupt("dense table directory checksum"));
+            }
+            let shard_start = shard * ROWS_PER_SHARD;
+            for block_region in self.regions(
+                ROWS_PER_BLOCK,
+                shard_start..shard_start + shard_rows,
+                selected,
+            ) {
+                let Region::Values(block, selected) = block_region else {
+                    unreachable!("shard selection contains only present keys");
+                };
+                let local_block = block - shard * BLOCKS_PER_SHARD;
+                let at = local_block * DIRECTORY_ENTRY;
+                let begin = read_u32(&directory[at..]) as usize;
+                let end = if local_block + 1 == blocks {
+                    slab.len()
+                } else {
+                    read_u32(&directory[at + DIRECTORY_ENTRY..]) as usize
+                };
+                let body = slab
+                    .get(begin..end)
+                    .filter(|body| (4..=MAX_BLOCK + 4).contains(&<[u8]>::len(body)))
+                    .ok_or_else(|| corrupt("dense table block span"))?;
+                if (local_block == 0 && begin != 0)
+                    || digest(body) != directory[at + 4..at + DIRECTORY_ENTRY]
+                {
+                    return Err(corrupt("dense table block checksum"));
+                }
+                let block_rows = self.rows(block, ROWS_PER_BLOCK);
+                let body = decode(body, block_rows, &mut decoded, &mut budget)?;
+                let first = u64::from(self.first) + (block * ROWS_PER_BLOCK) as u64;
+                let mut deliver = |key: u32| {
+                    let slot = (u64::from(key) - first) as usize;
+                    let begin = slot.checked_sub(1).map_or(0, |slot| end_offset(body, slot));
+                    let end = end_offset(body, slot);
+                    let value = &body[block_rows * 2 + begin..block_rows * 2 + end];
+                    budget.entry(value.len() as u64)?;
+                    visit(key, Some(value))
+                };
+                match selected {
+                    Selection::Keys(keys) => keys.iter().copied().try_for_each(&mut deliver)?,
+                    Selection::All(_) => (first..first + block_rows as u64)
+                        .try_for_each(|key| deliver(key as u32))?,
+                    Selection::Range { start, end, .. } => {
+                        let lo = first.max(u64::from(start));
+                        let hi = (first + block_rows as u64 - 1).min(u64::from(end));
+                        if lo <= hi {
+                            (lo..=hi).try_for_each(|key| deliver(key as u32))?;
+                        }
+                    }
                 }
             }
             budget.time()?;
@@ -280,11 +391,37 @@ impl Dense {
         ordinals: std::ops::Range<usize>,
         mut selection: Selection<'a>,
     ) -> impl Iterator<Item = Region<'a>> {
-        let mut covered = ordinals.start / width..ordinals.end.div_ceil(width);
+        let mut covered = match selection {
+            Selection::Range { start, end, .. } if !ordinals.is_empty() => {
+                let ord_lo = u64::from(self.first) + ordinals.start as u64;
+                let ord_hi = u64::from(self.first) + (ordinals.end - 1) as u64;
+                let lo = ord_lo.max(u64::from(start));
+                let hi = ord_hi.min(u64::from(end));
+                if lo <= hi {
+                    let first_ord = (lo - u64::from(self.first)) as usize;
+                    let last_ord = (hi - u64::from(self.first)) as usize;
+                    first_ord / width..(last_ord / width) + 1
+                } else {
+                    0..0
+                }
+            }
+            Selection::Range { .. } => 0..0,
+            _ => ordinals.start / width..ordinals.end.div_ceil(width),
+        };
         std::iter::from_fn(move || match &mut selection {
             Selection::All(_) => covered
                 .next()
                 .map(|region| Region::Values(region, Selection::All(0))),
+            Selection::Range { base, start, end } => covered.next().map(|region| {
+                Region::Values(
+                    region,
+                    Selection::Range {
+                        base: *base,
+                        start: *start,
+                        end: *end,
+                    },
+                )
+            }),
             Selection::Keys(keys) => {
                 let first = *keys.first()?;
                 let Some(ordinal) = first
@@ -436,7 +573,7 @@ fn end_offset(body: &[u8], slot: usize) -> usize {
 fn decode<'a>(
     encoded: &'a [u8],
     rows: usize,
-    decoded: &'a mut Vec<u8>,
+    decoded: &'a mut [u8; MAX_BLOCK],
     budget: &mut Budget,
 ) -> Result<&'a [u8]> {
     let header = read_u32(encoded);
@@ -446,9 +583,6 @@ fn decode<'a>(
     }
     budget.charge_decoded(length)?;
     let body = if header & COMPRESSED != 0 {
-        if decoded.len() < length {
-            decoded.resize(length, 0);
-        }
         let output = &mut decoded[..length];
         if lz4_flex::block::decompress_into(&encoded[4..], output)
             .map_err(|_| corrupt("dense table LZ4 block"))?

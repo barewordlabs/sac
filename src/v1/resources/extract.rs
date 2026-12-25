@@ -2,47 +2,45 @@ use super::read::ArchiveReader;
 use super::*;
 use std::path::{Path, PathBuf};
 
+/// One entry of the extraction report.
 #[derive(Clone, Debug)]
 pub struct ExtractionEntry {
+    /// Path in the archive.
     pub logical_path: ResourcePath,
+    /// Path that was created. It differs if the host cannot use the original
+    /// names.
     pub destination: Vec<String>,
+    /// What the entry is.
     pub kind: EntryKind,
+    /// BLAKE3 digest of a file's content.
     pub digest: Option<[u8; 32]>,
+    /// Whether the created path differs from the original one.
     pub mapped: bool,
 }
+/// What an extraction created.
 #[derive(Clone, Debug)]
 pub struct ExtractionReport {
+    /// Identity of the snapshot.
     pub snapshot_id: [u8; 32],
+    /// Entries of all kinds.
     pub entries: u64,
+    /// Regular files.
     pub files: u64,
+    /// Sum of the file lengths.
     pub logical_bytes: u64,
+    /// Entries that got another name.
     pub mapped_entries: u64,
+    /// The report file, or the restored tree itself.
     pub report_path: PathBuf,
+    /// Whether every stored byte was checked.
     pub physical_checked: bool,
+    /// Whether the core relationships of all objects were checked.
     pub core_checked: bool,
+    /// Whether an application profile was checked.
     pub profile_checked: bool,
 }
 
-/// Conservative native mapping. Lowercase portable ASCII names are retained.
-/// Every other byte name uses a fixed ASCII hash and is reversible via report.
-#[cfg(all(feature = "native", unix))]
-fn mapped_path(path: &[Vec<u8>]) -> Vec<String> {
-    path.iter()
-        .enumerate()
-        .map(|(i, key)| {
-            if portable_name(key) {
-                String::from_utf8(key.clone()).expect("ASCII checked")
-            } else {
-                let value = array(path[..=i].iter().cloned().map(Value::Bytes).collect());
-                let mut h = blake3::Hasher::new();
-                h.update(b"SAC1/extract-name\0");
-                h.update(&cbor::encode(&value));
-                format!("sac-{}", h.finalize().to_hex())
-            }
-        })
-        .collect()
-}
-#[cfg(all(feature = "native", unix))]
+#[cfg(all(feature = "native", any(unix, windows)))]
 fn portable_name(key: &[u8]) -> bool {
     if key.is_empty() || key.len() > 200 || key.starts_with(b"sac-") || key.last() == Some(&b'.') {
         return false;
@@ -71,15 +69,15 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveReader<'a, S> {
     /// All raw names, link targets, metadata and checksums are retained in the
     /// sibling report. Links and stored executable permissions are not applied.
     pub fn extract(&self, destination: &Path) -> Result<ExtractionReport> {
-        #[cfg(all(feature = "native", unix))]
+        #[cfg(all(feature = "native", any(unix, windows)))]
         {
-            native::extract(self, destination, native::Layout::Contained)
+            native::extract(self, destination, native::Layout::Contained, None)
         }
-        #[cfg(not(all(feature = "native", unix)))]
+        #[cfg(not(all(feature = "native", any(unix, windows))))]
         {
             let _ = destination;
             Err(Error::Unsupported(
-                "confined atomic extraction requires the native Unix host".into(),
+                "extraction needs the `native` feature on Unix or Windows".into(),
             ))
         }
     }
@@ -98,28 +96,51 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveReader<'a, S> {
     /// archives. A symbolic link target is restored as recorded and can name a
     /// path outside the tree. No entry is written through a link.
     pub fn extract_tree(&self, destination: &Path) -> Result<ExtractionReport> {
-        #[cfg(all(feature = "native", unix))]
+        #[cfg(all(feature = "native", any(unix, windows)))]
         {
-            native::extract(self, destination, native::Layout::Tree)
+            native::extract(self, destination, native::Layout::Tree, None)
         }
-        #[cfg(not(all(feature = "native", unix)))]
+        #[cfg(not(all(feature = "native", any(unix, windows))))]
         {
             let _ = destination;
             Err(Error::Unsupported(
-                "confined atomic extraction requires the native Unix host".into(),
+                "extraction needs the `native` feature on Unix or Windows".into(),
             ))
         }
     }
 }
 
-#[cfg(all(feature = "native", unix))]
+#[cfg(all(feature = "native", any(unix, windows)))]
+impl<S: ObjectStore + ?Sized> ArchiveReader<'_, S> {
+    /// Like [`extract`](Self::extract), without what `survey` lists as damaged.
+    /// The survey must be of this snapshot; other damage is an error.
+    pub fn extract_undamaged(
+        &self,
+        destination: &Path,
+        survey: &DamageSurvey,
+    ) -> Result<ExtractionReport> {
+        native::extract(self, destination, native::Layout::Contained, Some(survey))
+    }
+    /// Like [`extract_tree`](Self::extract_tree), without what `survey` lists as
+    /// damaged. The survey must be of this snapshot; other damage is an error.
+    pub fn extract_tree_undamaged(
+        &self,
+        destination: &Path,
+        survey: &DamageSurvey,
+    ) -> Result<ExtractionReport> {
+        native::extract(self, destination, native::Layout::Tree, Some(survey))
+    }
+}
+
+#[cfg(all(feature = "native", any(unix, windows)))]
 mod native {
+    use super::super::host::{self, Directory, NameProblem};
+    use super::super::pages::EntryView;
+    use super::super::read::BorrowedPath;
     use super::*;
-    use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags};
+    use crate::v1::cbor_view;
     use std::fs::File;
     use std::io::Write;
-    use std::os::fd::AsFd;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     static NONCE: AtomicU64 = AtomicU64::new(1);
@@ -136,6 +157,7 @@ mod native {
         reader: &ArchiveReader<'_, S>,
         destination: &Path,
         layout: Layout,
+        survey: Option<&DamageSurvey>,
     ) -> Result<ExtractionReport> {
         let parent_path = destination
             .parent()
@@ -153,36 +175,89 @@ mod native {
         let mut budget = Budget::new(reader.limits.clone());
         let mut counting = Budget::new(reader.limits.clone());
         counting.start = budget.start;
-        reader.visit_internal(&mut counting, true, &mut |entry, budget| {
-            check_native_path(&native_path(&entry.path, layout), budget)
-        })?;
-        let parent = File::open(parent_path)?;
-        let stage_name = make_stage(&parent)?;
-        let result = extract_stage(
+        let mut entries = 0u64;
+        let mut logical = 0u64;
+        visit(
             reader,
-            &parent,
-            &stage_name,
-            name,
+            survey,
+            &mut counting,
+            true,
+            &mut |path, entry, budget| {
+                check_layout_path(path, layout, budget)?;
+                entries = entries
+                    .checked_add(1)
+                    .ok_or(Error::Limit("output entries"))?;
+                let [_, kind, _, value] = entry.fields()?;
+                if kind.uint()? == 0 {
+                    let length = value.fields::<3>()?[0].uint()?;
+                    logical = logical
+                        .checked_add(length)
+                        .ok_or(Error::Limit("output logical bytes"))?;
+                    if logical > budget.limits.max_temp_bytes {
+                        return Err(Error::Limit("staged output bytes"));
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        let parent = Directory::open(parent_path)?;
+        let stage_name = make_stage(&parent)?;
+        let target = StageTarget {
+            stage_name: &stage_name,
+            destination_name: name,
             destination,
             layout,
-            &mut budget,
-        );
+            survey,
+            entries,
+            logical,
+        };
+        let result = extract_stage(reader, &parent, &target, &mut budget);
         if result.is_err() {
-            let cap = cap_std::fs::Dir::from_std_file(parent.try_clone()?);
-            let _ = cap.remove_dir_all(&stage_name);
+            let _ = parent.remove_all(&stage_name);
         }
         result
     }
-    fn native_path(path: &[Vec<u8>], layout: Layout) -> Vec<Vec<u8>> {
-        match layout {
-            Layout::Contained => mapped_path(path)
-                .into_iter()
-                .map(String::into_bytes)
-                .collect(),
-            Layout::Tree => path.to_vec(),
+    /// Visit all entries, or those that a survey found intact.
+    fn visit<S: ObjectStore + ?Sized>(
+        reader: &ArchiveReader<'_, S>,
+        survey: Option<&DamageSurvey>,
+        budget: &mut Budget,
+        reserve: bool,
+        visitor: &mut impl FnMut(&BorrowedPath, EntryView<'_>, &mut Budget) -> Result<()>,
+    ) -> Result<()> {
+        match survey {
+            Some(survey) => reader.visit_undamaged(survey, budget, reserve, visitor),
+            None => reader.visit_views_with_budget(budget, reserve, visitor),
         }
     }
-    fn make_stage(parent: &File) -> Result<String> {
+    fn check_layout_path(path: &BorrowedPath, layout: Layout, budget: &Budget) -> Result<()> {
+        budget.depth(path.len())?;
+        let mut bytes = 0usize;
+        for part in path.iter() {
+            // Mapped non-portable components have fixed ASCII length 68 ("sac-" + 64 hex chars).
+            let part_len = match layout {
+                Layout::Tree => part.len(),
+                Layout::Contained => {
+                    if portable_name(part) {
+                        part.len()
+                    } else {
+                        68
+                    }
+                }
+            };
+            if part_len > 255 {
+                return Err(Error::Limit("destination path length"));
+            }
+            bytes = bytes
+                .checked_add(part_len + 1)
+                .ok_or(Error::Limit("destination path length"))?;
+        }
+        if bytes > 4096 {
+            return Err(Error::Limit("destination path length"));
+        }
+        budget.memory(bytes.saturating_mul(4))
+    }
+    fn make_stage(parent: &Directory) -> Result<String> {
         for _ in 0..32 {
             let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
             let time = std::time::SystemTime::now()
@@ -194,140 +269,194 @@ mod native {
                 ".sac-extract-{}",
                 &blake3::hash(text.as_bytes()).to_hex()[..24]
             );
-            match fs::mkdirat(parent, &name, Mode::from_bits_truncate(0o700)) {
+            match parent.create(name.as_bytes()) {
                 Ok(()) => return Ok(name),
-                Err(rustix::io::Errno::EXIST) => continue,
-                Err(e) => return Err(std::io::Error::from(e).into()),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
             }
         }
         Err(Error::Busy)
     }
-    fn open_dir<F: AsFd>(parent: &F, name: impl rustix::path::Arg) -> Result<File> {
-        Ok(fs::openat(
-            parent,
-            name,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(std::io::Error::from)?
-        .into())
+    fn create_dir(parent: &Directory, name: &[u8]) -> Result<Directory> {
+        parent.create(name)?;
+        parent.child(name)
     }
-    fn create_dir(parent: &File, name: &[u8]) -> Result<File> {
-        fs::mkdirat(parent, name, Mode::from_bits_truncate(0o700)).map_err(std::io::Error::from)?;
-        open_dir(parent, name)
-    }
-    fn descend(root: &File, components: &[Vec<u8>]) -> Result<File> {
+    fn descend(root: &Directory, components: &[Vec<u8>]) -> Result<Directory> {
         let mut current = root.try_clone()?;
         for name in components {
-            current = open_dir(&current, name.as_slice())?;
+            current = current.child(name)?;
         }
         Ok(current)
     }
-    /// Permission bits the process file-creation mask leaves to a new entry.
-    fn creation_mask(stage: &File) -> Result<u32> {
-        fs::mkdirat(stage, "mask", Mode::from_bits_truncate(0o777))
-            .map_err(std::io::Error::from)?;
-        let mode = fs::statat(stage, "mask", AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(std::io::Error::from)?
-            .st_mode;
-        fs::unlinkat(stage, "mask", AtFlags::REMOVEDIR).map_err(std::io::Error::from)?;
-        Ok(mode as u32 & 0o777)
-    }
-    /// Recorded permission bits and modification time, when present. Core
-    /// schema validation has already bounded both values.
-    fn recorded(metadata: &Value) -> (Option<u32>, Option<SystemTime>) {
-        let mut mode = None;
-        let mut modified = None;
-        let Value::Map(entries) = metadata else {
-            return (mode, modified);
-        };
-        for entry in entries {
-            match (&entry.key, &entry.value) {
-                (Value::Text(key), Value::Uint(bits)) if key == "mode" => {
-                    mode = Some(*bits as u32 & 0o777);
+    /// Whether a link names a directory of the archive. Windows distinguishes
+    /// both kinds of links, and other systems ignore this.
+    fn names_directory<S: ObjectStore + ?Sized>(
+        reader: &ArchiveReader<'_, S>,
+        link: &BorrowedPath,
+        target: &[u8],
+    ) -> Result<bool> {
+        if cfg!(not(windows)) || target.first() == Some(&b'/') {
+            return Ok(false);
+        }
+        let mut path: Vec<Vec<u8>> = (0..link.len() - 1)
+            .map(|i| link.component(i).to_vec())
+            .collect();
+        for part in target.split(|byte| *byte == b'/') {
+            match part {
+                b"" | b"." => (),
+                b".." => {
+                    if path.pop().is_none() {
+                        return Ok(false);
+                    }
                 }
-                (Value::Text(key), Value::Array(fields)) if key == "mtime" => {
-                    modified = match fields.as_slice() {
-                        [Value::Uint(seconds), Value::Uint(nanoseconds)] => {
-                            UNIX_EPOCH.checked_add(Duration::new(*seconds, *nanoseconds as u32))
-                        }
-                        // The encoded integer is `-1 - argument` seconds.
-                        [Value::NInt(argument), Value::Uint(nanoseconds)] => argument
-                            .checked_add(1)
-                            .and_then(|seconds| {
-                                UNIX_EPOCH.checked_sub(Duration::from_secs(seconds))
-                            })
-                            .and_then(|time| time.checked_add(Duration::from_nanos(*nanoseconds))),
-                        _ => None,
-                    };
+                name => path.push(name.to_vec()),
+            }
+        }
+        if path.is_empty() {
+            return Ok(true);
+        }
+        Ok(matches!(
+            reader.lookup(&path)?,
+            Lookup::Found { entry, .. } if entry.kind == EntryKind::Directory
+        ))
+    }
+    struct MetadataAttrs<'a> {
+        mode: Option<u32>,
+        modified: Option<SystemTime>,
+        digest: Option<&'a [u8]>,
+    }
+
+    /// Recorded permission bits, modification time, and optional whole-resource
+    /// digest parsed directly from the borrowed CBOR metadata map without allocation.
+    fn metadata_attrs(metadata: cbor_view::Item<'_>) -> Result<MetadataAttrs<'_>> {
+        let mut attrs = MetadataAttrs {
+            mode: None,
+            modified: None,
+            digest: None,
+        };
+        let Ok(pairs) = metadata.map() else {
+            return Ok(attrs);
+        };
+        for pair in pairs {
+            let (key, value) = pair?;
+            let Ok(key) = key.text() else {
+                continue;
+            };
+            match key {
+                "mode" => {
+                    if let Ok(bits) = value.uint() {
+                        attrs.mode = Some(bits as u32 & 0o777);
+                    }
+                }
+                "mtime" => {
+                    if let Ok([sec, nsec]) = value.fields::<2>()
+                        && let (Ok((negative, arg)), Ok(nanoseconds)) = (sec.integer(), nsec.uint())
+                    {
+                        attrs.modified = if negative {
+                            arg.checked_add(1)
+                                .and_then(|s| UNIX_EPOCH.checked_sub(Duration::from_secs(s)))
+                                .and_then(|t| t.checked_add(Duration::from_nanos(nanoseconds)))
+                        } else {
+                            UNIX_EPOCH.checked_add(Duration::new(arg, nanoseconds as u32))
+                        };
+                    }
+                }
+                "byte_digest" => {
+                    attrs.digest = Some(value.bytes()?);
                 }
                 _ => {}
             }
         }
-        (mode, modified)
+        Ok(attrs)
     }
-    /// A restored directory whose entries are all in place.
+    /// Maximum open directory file descriptors kept cached on the traversal
+    /// stack so deep trees (up to 256 levels) never exhaust low FD limits
+    /// (such as macOS's default 256 soft limit).
+    const MAX_OPEN_DIRS: usize = 64;
+
+    /// A restored directory whose entries are not all in place yet.
     struct OpenDirectory {
         depth: usize,
-        handle: File,
+        path: Vec<Vec<u8>>,
+        handle: Option<Directory>,
         mode: u32,
         modified: Option<SystemTime>,
     }
     impl OpenDirectory {
-        fn finish(self) -> Result<()> {
-            if let Some(modified) = self.modified {
-                self.handle.set_modified(modified)?;
-            }
-            self.handle
-                .set_permissions(std::fs::Permissions::from_mode(self.mode))?;
-            flush(&self.handle)
+        fn finish(self, root: &Directory) -> Result<()> {
+            let dir = match self.handle {
+                Some(handle) => handle,
+                None => descend(root, &self.path)?,
+            };
+            dir.finish(self.mode, self.modified)
         }
     }
+
+    fn map_tree_err<T>(result: Result<T>) -> Result<T> {
+        result.map_err(|error| match error {
+            Error::Io(io) => unrepresentable(io),
+            other => other,
+        })
+    }
+
+    /// Map the component at `prefix_len - 1` (1-indexed prefix of `path`) into
+    /// either a borrowed portable ASCII name or an owned `sac-<hex>` hash.
+    fn map_component_prefix<'a>(
+        path: &'a BorrowedPath,
+        prefix_len: usize,
+        hash_scratch: &mut Vec<u8>,
+    ) -> std::borrow::Cow<'a, str> {
+        let key = path.component(prefix_len - 1);
+        if portable_name(key) {
+            std::borrow::Cow::Borrowed(std::str::from_utf8(key).expect("ASCII checked"))
+        } else {
+            hash_scratch.clear();
+            cbor::write_head(4, prefix_len as u64, hash_scratch);
+            for idx in 0..prefix_len {
+                let comp = path.component(idx);
+                cbor::write_head(2, comp.len() as u64, hash_scratch);
+                hash_scratch.extend_from_slice(comp);
+            }
+            let mut h = blake3::Hasher::new();
+            h.update(b"SAC1/extract-name\0");
+            h.update(hash_scratch);
+            std::borrow::Cow::Owned(format!("sac-{}", h.finalize().to_hex()))
+        }
+    }
+
+    struct ContainedDir {
+        raw: Vec<u8>,
+        mapped: String,
+        handle: Option<Directory>,
+    }
+
+    struct StageTarget<'a> {
+        stage_name: &'a str,
+        destination_name: &'a std::ffi::OsStr,
+        destination: &'a Path,
+        layout: Layout,
+        survey: Option<&'a DamageSurvey>,
+        entries: u64,
+        logical: u64,
+    }
+
     fn extract_stage<S: ObjectStore + ?Sized>(
         reader: &ArchiveReader<'_, S>,
-        parent: &File,
-        stage_name: &str,
-        destination_name: &std::ffi::OsStr,
-        destination: &Path,
-        layout: Layout,
+        parent: &Directory,
+        target: &StageTarget<'_>,
         budget: &mut Budget,
     ) -> Result<ExtractionReport> {
-        let stage = open_dir(parent, stage_name)?;
-        let preflight = create_dir(&stage, b"preflight")?;
-        let mut entries = 0u64;
-        let mut logical = 0u64;
+        let &StageTarget {
+            stage_name,
+            destination_name,
+            destination,
+            layout,
+            survey,
+            entries,
+            logical,
+        } = target;
+        let stage = parent.child(stage_name.as_bytes())?;
         let mut temporary = 0u64;
-        // Placeholders are directories regardless of logical type. This is a
-        // disk-backed collision inventory that also tests the actual host names.
-        reader.visit_internal(budget, true, &mut |entry, budget| {
-            let mapped = native_path(&entry.path, layout);
-            check_native_path(&mapped, budget)?;
-            let parent = descend(&preflight, &mapped[..mapped.len() - 1])?;
-            charge(
-                &mut temporary,
-                4096,
-                budget.limits.max_temp_bytes,
-                "preflight temporary storage",
-            )?;
-            match create_dir(&parent, mapped.last().unwrap()) {
-                Ok(_) => {}
-                Err(Error::Io(error)) if layout == Layout::Tree => {
-                    return Err(unrepresentable(error));
-                }
-                Err(error) => return Err(error),
-            }
-            entries = entries
-                .checked_add(1)
-                .ok_or(Error::Limit("output entries"))?;
-            if entry.kind == EntryKind::File {
-                logical = logical
-                    .checked_add(entry.length)
-                    .ok_or(Error::Limit("output logical bytes"))?;
-            }
-            Ok(())
-        })?;
-        drop(preflight);
-        cap_std::fs::Dir::from_std_file(stage.try_clone()?).remove_dir_all("preflight")?;
         let content = create_dir(&stage, b"content")?;
         let mut result = ExtractionReport {
             snapshot_id: reader.snapshot.hash.0,
@@ -344,95 +473,104 @@ mod native {
             profile_checked: false,
         };
         if layout == Layout::Tree {
-            let mask = creation_mask(&stage)?;
+            let mask = stage.creation_mask()?;
             let mut open: Vec<OpenDirectory> = Vec::new();
-            reader.visit_raw_with_budget(budget, false, &mut |path, inner, budget| {
+            let mut open_fds = 0usize;
+            visit(reader, survey, budget, false, &mut |path, entry, budget| {
                 while open.last().is_some_and(|d| d.depth >= path.len()) {
-                    open.pop().unwrap().finish()?;
+                    let closing = open.pop().unwrap();
+                    if closing.handle.is_some() {
+                        open_fds -= 1;
+                    }
+                    closing.finish(&content)?;
                 }
-                let entry = inner.public(path.clone());
-                let parent = match open.last() {
-                    Some(directory) => directory.handle.try_clone()?,
-                    None => content.try_clone()?,
+                let fallback_parent;
+                let parent_ref: &Directory = match open.last() {
+                    Some(directory) => match directory.handle.as_ref() {
+                        Some(handle) => handle,
+                        None => {
+                            fallback_parent = descend(&content, &directory.path)?;
+                            &fallback_parent
+                        }
+                    },
+                    None => &content,
                 };
-                let name = path.last().unwrap().as_slice();
-                let (mode, modified) = recorded(&entry.metadata);
-                match entry.kind {
-                    EntryKind::Directory => open.push(OpenDirectory {
-                        depth: path.len(),
-                        handle: create_dir(&parent, name)?,
-                        mode: (mode.unwrap_or(0o777) & mask) | 0o700,
-                        modified,
-                    }),
-                    EntryKind::Symlink => fs::symlinkat(
-                        entry.link_target.as_deref().unwrap_or_default(),
-                        &parent,
-                        name,
-                    )
-                    .map_err(std::io::Error::from)?,
-                    EntryKind::File => {
+                let [_, kind, metadata, value] = entry.fields()?;
+                let name = path.last();
+                let MetadataAttrs {
+                    mode,
+                    modified,
+                    digest: declared_digest,
+                } = metadata_attrs(metadata)?;
+                match kind.uint()? {
+                    1 => {
+                        map_tree_err(parent_ref.create(name).map_err(Error::from))?;
+                        let handle = if open_fds < MAX_OPEN_DIRS {
+                            open_fds += 1;
+                            Some(parent_ref.child(name)?)
+                        } else {
+                            None
+                        };
+                        open.push(OpenDirectory {
+                            depth: path.len(),
+                            path: if handle.is_some() {
+                                Vec::new()
+                            } else {
+                                path.to_resource_path()
+                            },
+                            handle,
+                            mode: (mode.unwrap_or(0o777) & mask) | 0o700,
+                            modified,
+                        });
+                    }
+                    2 => {
+                        let target = value.bytes()?;
+                        let directory = names_directory(reader, path, target)?;
+                        map_tree_err(parent_ref.create_link(name, target, directory))?;
+                    }
+                    0 => {
+                        let length = value.fields::<3>()?[0].uint()?;
                         charge(
                             &mut temporary,
-                            entry.length,
+                            length,
                             budget.limits.max_temp_bytes,
                             "staged output bytes",
                         )?;
-                        let mut output = HashWriter {
-                            file: create_file(&parent, name)?,
-                            hash: blake3::Hasher::new(),
-                        };
-                        reader.read_entry(&inner, 0, entry.length, &mut output, budget)?;
-                        tree::check_declared_digest(
-                            &entry.metadata,
-                            output.hash.finalize().as_bytes(),
-                        )?;
-                        if let Some(modified) = modified {
-                            output.file.set_modified(modified)?;
+                        let mut file = map_tree_err(parent_ref.create_file(name))?;
+                        if let Some(expected) = declared_digest {
+                            let mut output = HashWriter {
+                                file,
+                                hash: blake3::Hasher::new(),
+                            };
+                            reader.read_entry_view(entry, 0, length, &mut output, budget)?;
+                            if expected != output.hash.finalize().as_bytes() {
+                                return Err(corrupt("whole-resource digest mismatch"));
+                            }
+                            file = output.file;
+                        } else {
+                            reader.read_entry_view(entry, 0, length, &mut file, budget)?;
                         }
-                        output
-                            .file
-                            .set_permissions(std::fs::Permissions::from_mode(
-                                mode.unwrap_or(0o666) & mask,
-                            ))?;
-                        flush(&output.file)?;
+                        host::finish_file(&file, mode.unwrap_or(0o666) & mask, modified)?;
                         result.files += 1;
                     }
+                    _ => return Err(corrupt("directory type")),
                 }
                 budget.time()
             })?;
             while let Some(directory) = open.pop() {
-                directory.finish()?;
+                directory.finish(&content)?;
             }
-            OpenDirectory {
-                depth: 0,
-                handle: content,
-                mode: (0o777 & mask) | 0o700,
-                modified: None,
-            }
-            .finish()?;
-            barrier(&stage)?;
-            fs::renameat_with(
-                &stage,
-                "content",
-                parent,
-                destination_name,
-                RenameFlags::NOREPLACE,
-            )
-            .map_err(std::io::Error::from)?;
+            content.finish((0o777 & mask) | 0o700, None)?;
+            stage.barrier()?;
+            stage.install("content", parent, destination_name)?;
             // The stage is empty and private. Failing to remove it must not
             // report an installed tree as an error.
-            let _ = fs::unlinkat(parent, stage_name, AtFlags::REMOVEDIR);
-            barrier(parent)?;
+            let _ = parent.remove_empty(stage_name);
+            parent.barrier()?;
             return Ok(result);
         }
-        let mut report_file: File = fs::openat(
-            &stage,
-            "report.cbor",
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_bits_truncate(0o600),
-        )
-        .map_err(std::io::Error::from)?
-        .into();
+        let report_raw = stage.create_file(b"report.cbor")?;
+        let mut report_file = std::io::BufWriter::with_capacity(64 * 1024, report_raw);
         report_file.write_all(&[0x84])?;
         report_file.write_all(&cbor::encode(&Value::Text("sac.extract-report.v1".into())))?;
         report_file.write_all(&cbor::encode(&Value::Bytes(
@@ -441,162 +579,177 @@ mod native {
         report_file.write_all(&cbor::encode(&uint(entries)))?;
         write_array_head(&mut report_file, entries)?;
         let mut report_bytes = 0u64;
-        reader.visit_raw_with_budget(budget, false, &mut |path, inner, budget| {
-            let entry = inner.public(path.clone());
-            let mapped = mapped_path(&entry.path);
-            let ancestors: Vec<Vec<u8>> = mapped[..mapped.len() - 1]
+        let mut dir_stack: Vec<ContainedDir> = Vec::new();
+        let mut open_fds = 0usize;
+        let mut hash_scratch = Vec::with_capacity(256);
+        let mut row_buf = Vec::with_capacity(512);
+        visit(reader, survey, budget, false, &mut |path, entry, budget| {
+            let [_, kind_item, metadata, value] = entry.fields()?;
+            let kind_u64 = kind_item.uint()?;
+            let declared_digest = metadata_attrs(metadata)?.digest;
+            // Keep dir_stack synced to the parent prefix of `path`.
+            let parent_len = path.len() - 1;
+            let common = dir_stack
                 .iter()
-                .map(|name| name.as_bytes().to_vec())
-                .collect();
-            let parent = descend(&content, &ancestors)?;
-            let name = mapped.last().unwrap();
-            let digest = match entry.kind {
-                EntryKind::Directory => {
-                    create_dir(&parent, name.as_bytes())?;
-                    None
+                .enumerate()
+                .take(parent_len)
+                .take_while(|(idx, d)| d.raw.as_slice() == path.component(*idx))
+                .count();
+            while dir_stack.len() > common {
+                if dir_stack.pop().unwrap().handle.is_some() {
+                    open_fds -= 1;
                 }
-                EntryKind::Symlink => None,
-                EntryKind::File => {
+            }
+            let mapped_leaf = map_component_prefix(path, path.len(), &mut hash_scratch);
+            let mut extra_mapped: Vec<String> = Vec::new();
+            for idx in dir_stack.len()..parent_len {
+                extra_mapped
+                    .push(map_component_prefix(path, idx + 1, &mut hash_scratch).into_owned());
+            }
+            let fallback_parent;
+            let parent_ref: &Directory = if parent_len == 0 {
+                &content
+            } else if dir_stack.len() == parent_len
+                && let Some(handle) = dir_stack.last().and_then(|d| d.handle.as_ref())
+            {
+                handle
+            } else {
+                let mut ancestors: Vec<Vec<u8>> = Vec::with_capacity(parent_len);
+                for ancestor in &dir_stack {
+                    ancestors.push(ancestor.mapped.as_bytes().to_vec());
+                }
+                for ancestor in &extra_mapped {
+                    ancestors.push(ancestor.as_bytes().to_vec());
+                }
+                fallback_parent = descend(&content, &ancestors)?;
+                &fallback_parent
+            };
+            let name = mapped_leaf.as_ref();
+            let (digest, link_target): (Option<[u8; 32]>, Option<&[u8]>) = match kind_u64 {
+                1 => {
+                    parent_ref.create(name.as_bytes())?;
+                    let handle = if open_fds < MAX_OPEN_DIRS {
+                        open_fds += 1;
+                        Some(parent_ref.child(name.as_bytes())?)
+                    } else {
+                        None
+                    };
+                    if dir_stack.len() == parent_len {
+                        dir_stack.push(ContainedDir {
+                            raw: path.last().to_vec(),
+                            mapped: name.to_owned(),
+                            handle,
+                        });
+                    }
+                    (None, None)
+                }
+                2 => (None, Some(value.bytes()?)),
+                0 => {
+                    let length = value.fields::<3>()?[0].uint()?;
                     charge(
                         &mut temporary,
-                        entry.length,
+                        length,
                         budget.limits.max_temp_bytes,
                         "staged output bytes",
                     )?;
                     let mut output = HashWriter {
-                        file: create_file(&parent, name.as_bytes())?,
+                        file: parent_ref.create_file(name.as_bytes())?,
                         hash: blake3::Hasher::new(),
                     };
-                    reader.read_entry(&inner, 0, entry.length, &mut output, budget)?;
+                    reader.read_entry_view(entry, 0, length, &mut output, budget)?;
                     let digest = *output.hash.finalize().as_bytes();
-                    tree::check_declared_digest(&entry.metadata, &digest)?;
-                    flush(&output.file)?;
+                    if let Some(expected) = declared_digest
+                        && expected != digest
+                    {
+                        return Err(corrupt("whole-resource digest mismatch"));
+                    }
+                    host::flush(&output.file)?;
                     result.files += 1;
-                    Some(digest)
+                    (Some(digest), None)
+                }
+                _ => return Err(corrupt("directory type")),
+            };
+            let mapped_component = |idx: usize| -> &str {
+                if idx + 1 == path.len() {
+                    name
+                } else if idx < dir_stack.len() {
+                    dir_stack[idx].mapped.as_str()
+                } else {
+                    extra_mapped[idx - dir_stack.len()].as_str()
                 }
             };
-            let was_mapped = entry
-                .path
-                .iter()
-                .zip(&mapped)
-                .any(|(a, b)| a.as_slice() != b.as_bytes());
+            let was_mapped =
+                (0..path.len()).any(|idx| path.component(idx) != mapped_component(idx).as_bytes());
             if was_mapped {
                 result.mapped_entries += 1;
             }
-            let row = array(vec![
-                array(entry.path.into_iter().map(Value::Bytes).collect()),
-                array(mapped.into_iter().map(Value::Text).collect()),
-                uint(match entry.kind {
-                    EntryKind::File => 0,
-                    EntryKind::Directory => 1,
-                    EntryKind::Symlink => 2,
-                }),
-                entry.metadata,
-                entry.link_target.map(Value::Bytes).unwrap_or(Value::Null),
-                digest
-                    .map(|d| Value::Bytes(d.to_vec()))
-                    .unwrap_or(Value::Null),
-                Value::Bool(was_mapped),
-            ]);
-            let encoded = cbor::encode(&row);
+            // Encode the deterministic CBOR report row directly into `row_buf`
+            // without building an intermediate owned `Value` tree.
+            row_buf.clear();
+            cbor::write_head(4, 7, &mut row_buf);
+            cbor::write_head(4, path.len() as u64, &mut row_buf);
+            for comp in path.iter() {
+                cbor::write_head(2, comp.len() as u64, &mut row_buf);
+                row_buf.extend_from_slice(comp);
+            }
+            cbor::write_head(4, path.len() as u64, &mut row_buf);
+            for idx in 0..path.len() {
+                let comp = mapped_component(idx);
+                cbor::write_head(3, comp.len() as u64, &mut row_buf);
+                row_buf.extend_from_slice(comp.as_bytes());
+            }
+            cbor::write_head(0, kind_u64, &mut row_buf);
+            row_buf.extend_from_slice(metadata.encoded());
+            match link_target {
+                Some(target) => {
+                    cbor::write_head(2, target.len() as u64, &mut row_buf);
+                    row_buf.extend_from_slice(target);
+                }
+                None => row_buf.push(0xf6),
+            }
+            match digest {
+                Some(d) => {
+                    cbor::write_head(2, d.len() as u64, &mut row_buf);
+                    row_buf.extend_from_slice(&d);
+                }
+                None => row_buf.push(0xf6),
+            }
+            row_buf.push(if was_mapped { 0xf5 } else { 0xf4 });
             charge(
                 &mut report_bytes,
-                encoded.len() as u64,
+                row_buf.len() as u64,
                 budget.limits.max_temp_bytes.saturating_sub(temporary),
                 "extraction report bytes",
             )?;
-            report_file.write_all(&encoded)?;
+            report_file.write_all(&row_buf)?;
             budget.time()?;
             Ok(())
         })?;
-        flush(&report_file)?;
-        sync_directories(&content, budget, 0)?;
-        barrier(&stage)?;
-        fs::renameat_with(
-            parent,
-            stage_name,
-            parent,
-            destination_name,
-            RenameFlags::NOREPLACE,
-        )
-        .map_err(std::io::Error::from)?;
-        barrier(parent)?;
+        dir_stack.clear();
+        report_file.flush()?;
+        let report_raw = report_file.into_inner().map_err(|e| e.into_error())?;
+        host::flush(&report_raw)?;
+        drop(report_raw);
+        content.flush_tree()?;
+        stage.barrier()?;
+        parent.install(stage_name, parent, destination_name)?;
+        parent.barrier()?;
         Ok(result)
-    }
-    fn create_file(parent: &File, name: &[u8]) -> Result<File> {
-        Ok(fs::openat(
-            parent,
-            name,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_bits_truncate(0o600),
-        )
-        .map_err(std::io::Error::from)?
-        .into())
     }
     /// A recorded name the destination filesystem refused as a placeholder.
     fn unrepresentable(error: std::io::Error) -> Error {
-        use rustix::io::Errno;
-        let code = error.raw_os_error();
-        if error.kind() == std::io::ErrorKind::AlreadyExists {
-            Error::Unsupported(
-                "two entry names are the same name on the destination filesystem; \
-                 use the contained extraction, which maps such names"
-                    .into(),
-            )
-        } else if [Errno::ILSEQ, Errno::INVAL, Errno::NAMETOOLONG]
-            .iter()
-            .any(|errno| code == Some(errno.raw_os_error()))
-        {
-            Error::Unsupported(
-                "an entry name cannot be stored on the destination filesystem; \
-                 use the contained extraction, which maps such names"
-                    .into(),
-            )
-        } else {
-            error.into()
-        }
-    }
-    fn check_native_path(path: &[Vec<u8>], budget: &Budget) -> Result<()> {
-        budget.depth(path.len())?;
-        let bytes = path.iter().try_fold(0usize, |n, p| {
-            n.checked_add(p.len() + 1)
-                .ok_or(Error::Limit("destination path length"))
-        })?;
-        if bytes > 4096 || path.iter().any(|p| p.len() > 255) {
-            return Err(Error::Limit("destination path length"));
-        }
-        budget.memory(bytes.saturating_mul(4))
-    }
-    fn sync_directories(dir: &File, budget: &Budget, depth: usize) -> Result<()> {
-        budget.depth(depth)?;
-        let capability = cap_std::fs::Dir::from_std_file(dir.try_clone()?);
-        for entry in capability.entries()? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                let child = open_dir(dir, entry.file_name())?;
-                sync_directories(&child, budget, depth + 1)?;
+        let problem = match host::name_problem(&error) {
+            Some(NameProblem::Same) => {
+                "two entry names are the same name on the destination filesystem"
             }
-        }
-        flush(dir)?;
-        Ok(())
-    }
-    /// Hand one file or directory to the storage device. On macOS this does
-    /// not ask the device to empty its own write cache: `barrier` does that
-    /// once, for every earlier `flush`, before the result is installed.
-    fn flush(file: &File) -> Result<()> {
-        #[cfg(target_os = "macos")]
-        fs::fsync(file).map_err(std::io::Error::from)?;
-        #[cfg(not(target_os = "macos"))]
-        file.sync_all()?;
-        Ok(())
-    }
-    /// Make this object and all data flushed before it durable on the device.
-    fn barrier(file: &File) -> Result<()> {
-        #[cfg(target_os = "macos")]
-        fs::fcntl_fullfsync(file).map_err(std::io::Error::from)?;
-        #[cfg(not(target_os = "macos"))]
-        file.sync_all()?;
-        Ok(())
+            Some(NameProblem::Invalid) => {
+                "an entry name cannot be stored on the destination filesystem"
+            }
+            None => return error.into(),
+        };
+        Error::Unsupported(format!(
+            "{problem}; use the contained extraction, which maps such names"
+        ))
     }
     fn write_array_head(out: &mut impl Write, n: u64) -> Result<()> {
         if n < 24 {

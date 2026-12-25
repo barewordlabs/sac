@@ -7,44 +7,69 @@ use super::cbor::{self, Value};
 use super::{CanonicalObject, Error, ObjectHash, ObjectRef, ObjectStore, ObjectView, Result};
 use std::time::{Duration, Instant};
 
+#[cfg(all(feature = "native", any(unix, windows)))]
+mod damage;
+#[cfg(all(feature = "native", any(unix, windows)))]
+pub use damage::{DamageScope, DamageSurvey, DamagedEntry};
 mod extract;
 mod graph;
 pub mod live_map;
-pub use live_map::{LiveMap, LiveMapReader};
-mod pages;
+pub use live_map::{LiveMap, LiveMapOptions, LiveMapReader};
+#[cfg(all(feature = "native", any(unix, windows)))]
+mod host;
+pub(crate) mod pages;
 mod read;
 #[cfg(feature = "native")]
 mod salvage;
 mod tree;
 pub use extract::{ExtractionEntry, ExtractionReport};
 pub use read::{
-    ArchiveReader, DirectoryValidated, Lookup, OpenedFile, ResourceView, VerificationReport,
-    VisitedFile,
+    ArchiveReader, DirectoryValidated, Lookup, NoSuchResource, OpenedFile, ResourceView,
+    VerificationReport, VisitedFile,
 };
 #[cfg(feature = "native")]
 pub use salvage::{SalvageReport, salvage};
 pub use tree::{ArchiveBuilder, ExtentAccumulator, FileContents, PackingStatistics, SparseSegment};
 
+/// A path as separate names. A name has 1 to 4,096 bytes of any value except
+/// NUL and slash, and is not `.` or `..`.
 pub type ResourcePath = Vec<Vec<u8>>;
+/// Files up to this size are stored in their directory page.
 pub const INLINE_LIMIT: usize = 48 * 1024;
+/// Target size of a directory page with inline files.
 pub const DIRECTORY_LEAF_LIMIT: usize = 128 * 1024;
+/// Largest size of other index pages.
 pub const PAGE_LIMIT: usize = 64 * 1024;
+/// Bytes of a file in one object, unless the writer chooses otherwise.
 pub const DEFAULT_CHUNK_SIZE: usize = 256 * 1024;
+/// Larger parts for writers that prefer throughput over small reads.
 pub const BULK_CHUNK_SIZE: usize = 1024 * 1024;
 
+/// Bounds on one operation. Every limit ends the operation with
+/// [`Error::Limit`].
 #[derive(Clone, Debug)]
 pub struct Limits {
+    /// Files, directories and links.
     pub max_entries: u64,
+    /// Sum of all file lengths.
     pub max_logical_bytes: u64,
+    /// Length of one file.
     pub max_file_bytes: u64,
+    /// Canonical bytes that are decoded, including repeated reads.
     pub max_decoded_bytes: u64,
+    /// Stored bytes that are read.
     pub max_source_bytes: u64,
+    /// Stored objects.
     pub max_frames: u64,
+    /// Links between objects.
     pub max_edges: u64,
     /// Resource path depth; arbitrary profile dependency chains use bounded iterative traversal.
     pub max_depth: usize,
+    /// Memory for indexes and buffers.
     pub max_memory_bytes: usize,
+    /// Bytes in temporary files.
     pub max_temp_bytes: u64,
+    /// Time from the start of the operation.
     pub max_elapsed: Duration,
 }
 impl Default for Limits {
@@ -65,42 +90,64 @@ impl Default for Limits {
     }
 }
 
+/// What an entry of a directory is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryKind {
+    /// A regular file.
     File,
+    /// A directory.
     Directory,
+    /// A symbolic link.
     Symlink,
 }
 
+/// One entry of an archive's tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResourceEntry {
+    /// Names from the root to the entry.
     pub path: ResourcePath,
+    /// What the entry is.
     pub kind: EntryKind,
+    /// Length of a file, or of a link's target. Zero for a directory.
     pub length: u64,
+    /// Recorded attributes, such as `mode` and `mtime`. Usually an empty map.
     pub metadata: Value,
+    /// The target of a symbolic link.
     pub link_target: Option<Vec<u8>>,
 }
 
+/// Declares that a snapshot follows a contract of an application.
 #[derive(Clone, Debug)]
 pub struct Profile {
+    /// Identifier, such as `org.example.dataset`.
     pub id: String,
+    /// Version of the contract.
     pub version: u32,
+    /// The object where the profile's own data begins.
     pub root: ObjectRef,
 }
+/// Declares that data uses a feature.
 #[derive(Clone, Debug)]
 pub struct Feature {
+    /// The profile that the feature belongs to, or `None` for the core.
     pub scope: Option<String>,
+    /// Identifier of the feature.
     pub id: String,
+    /// Version of the feature.
     pub version: u32,
+    /// Whether a reader that does not know the feature must refuse the data.
     pub required: bool,
 }
 
+/// Split a path at its slashes and check each name.
 pub fn path_from_str(path: &str) -> Result<ResourcePath> {
     let components: ResourcePath = path.split('/').map(|s| s.as_bytes().to_vec()).collect();
     validate_path(&components, &Limits::default())?;
     Ok(components)
 }
 
+/// Store a snapshot: a resource directory with its profiles and features.
+/// Publish it with the store's `publish` method.
 pub fn snapshot<S: ObjectStore + ?Sized>(
     store: &mut S,
     directory: ObjectRef,
@@ -149,6 +196,8 @@ fn feature_key(feature: &Feature) -> Vec<u8> {
     ]))
 }
 
+/// Store a commit for a snapshot, with optional attestations and data that
+/// belongs to one live file.
 pub fn commit<S: ObjectStore + ?Sized>(
     store: &mut S,
     root: ObjectRef,

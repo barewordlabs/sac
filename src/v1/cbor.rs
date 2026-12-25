@@ -32,8 +32,11 @@ pub enum Value {
 /// comparison without re-encoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MapEntry {
+    /// The key.
     pub key: Value,
+    /// The key's deterministic encoding, which decides the order of a map.
     pub key_bytes: Vec<u8>,
+    /// The value.
     pub value: Value,
 }
 
@@ -91,30 +94,35 @@ impl Value {
         entries.sort_by(|a, b| a.key_bytes.cmp(&b.key_bytes));
         Self::Map(entries)
     }
+    /// The elements of an array, or an error for another type.
     pub fn as_array(&self) -> Result<&[Value]> {
         match self {
             Self::Array(values) => Ok(values),
             _ => Err(corrupt("expected CBOR array")),
         }
     }
+    /// The entries of a map, or an error for another type.
     pub fn as_map(&self) -> Result<&[MapEntry]> {
         match self {
             Self::Map(entries) => Ok(entries),
             _ => Err(corrupt("expected CBOR map")),
         }
     }
+    /// The content of a byte string, or an error for another type.
     pub fn as_bytes(&self) -> Result<&[u8]> {
         match self {
             Self::Bytes(bytes) => Ok(bytes),
             _ => Err(corrupt("expected CBOR bytes")),
         }
     }
+    /// The content of a text, or an error for another type.
     pub fn as_text(&self) -> Result<&str> {
         match self {
             Self::Text(text) => Ok(text),
             _ => Err(corrupt("expected CBOR text")),
         }
     }
+    /// The value of an unsigned integer, or an error for another type.
     pub fn as_uint(&self) -> Result<u64> {
         match self {
             Self::Uint(value) => Ok(*value),
@@ -136,7 +144,8 @@ impl Value {
     /// A repeated map key or nesting past [`MAX_DEPTH`] is rejected; a value
     /// this process holds is never refused for its size.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let mut out = Vec::with_capacity(encoded_len(self));
+        let len = checked_encoded_len(self, 0)?;
+        let mut out = Vec::with_capacity(len);
         self.write(&mut out, 0)?;
         Ok(out)
     }
@@ -160,10 +169,9 @@ impl Value {
             }
         }
     }
-    /// Write this map with the value of text key `key` replaced by `raw`. The
-    /// caller has checked `raw` as one item at `depth + 1` with
-    /// [`item_end_nested`], as [`decode`] would check it in place; the value
-    /// this map holds for that key is not written.
+    /// Write this map with the value of text key `key` replaced by `raw`.
+    /// Validates `raw` as one deterministic CBOR item at `depth + 1` before
+    /// writing it in place; the value this map holds for that key is not written.
     pub fn write_with_raw(
         &self,
         out: &mut Vec<u8>,
@@ -173,6 +181,10 @@ impl Value {
     ) -> Result<()> {
         match self {
             Self::Map(entries) if entries.iter().any(|entry| entry.has_text_key(key)) => {
+                let end = item_end_nested(raw, 0, depth + 1)?;
+                if end != raw.len() {
+                    return Err(corrupt("raw CBOR map field"));
+                }
                 self.write_map(out, depth, Some((key, raw)))
             }
             _ => Err(corrupt("raw CBOR map field")),
@@ -183,16 +195,26 @@ impl Value {
             return Err(corrupt("expected CBOR map"));
         };
         nesting(depth)?;
-        // Decoded and built maps are already in key order; entries a caller
-        // pushed take their place here.
-        let mut ordered: Vec<&MapEntry> = entries.iter().collect();
-        ordered.sort_by(|a, b| a.key_bytes.cmp(&b.key_bytes));
-        if ordered.windows(2).any(|w| w[0].key_bytes == w[1].key_bytes) {
+        // Re-encode each key with full depth and canonical checks into one
+        // contiguous buffer so mutated or unsorted `MapEntry` values can never
+        // emit non-canonical or oversized-depth keys.
+        let mut key_buf = Vec::new();
+        let mut ordered: Vec<(usize, usize, &MapEntry)> = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let start = key_buf.len();
+            entry.key.write(&mut key_buf, depth + 1)?;
+            ordered.push((start, key_buf.len(), entry));
+        }
+        ordered.sort_by(|a, b| key_buf[a.0..a.1].cmp(&key_buf[b.0..b.1]));
+        if ordered
+            .windows(2)
+            .any(|w| key_buf[w[0].0..w[0].1] == key_buf[w[1].0..w[1].1])
+        {
             return Err(corrupt("duplicate CBOR map key"));
         }
         write_head(5, ordered.len() as u64, out);
-        for entry in ordered {
-            out.extend_from_slice(&entry.key_bytes);
+        for (start, end, entry) in ordered {
+            out.extend_from_slice(&key_buf[start..end]);
             match raw {
                 Some((key, raw)) if entry.has_text_key(key) => out.extend_from_slice(raw),
                 _ => entry.value.write(out, depth + 1)?,
@@ -217,34 +239,39 @@ pub fn encode(value: &Value) -> Vec<u8> {
     out
 }
 
+/// Append the deterministic encoding of a value to `out` without unbounded
+/// call-stack recursion.
 pub fn encode_into(value: &Value, out: &mut Vec<u8>) {
-    match value {
-        Value::Uint(v) => write_head(0, *v, out),
-        Value::NInt(v) => write_head(1, *v, out),
-        Value::Bytes(b) => {
-            write_head(2, b.len() as u64, out);
-            out.extend_from_slice(b);
-        }
-        Value::Text(s) => {
-            write_head(3, s.len() as u64, out);
-            out.extend_from_slice(s.as_bytes());
-        }
-        Value::Array(arr) => {
-            write_head(4, arr.len() as u64, out);
-            for v in arr {
-                encode_into(v, out);
+    let mut stack = vec![value];
+    while let Some(current) = stack.pop() {
+        match current {
+            Value::Uint(v) => write_head(0, *v, out),
+            Value::NInt(v) => write_head(1, *v, out),
+            Value::Bytes(b) => {
+                write_head(2, b.len() as u64, out);
+                out.extend_from_slice(b);
             }
-        }
-        Value::Map(entries) => {
-            write_head(5, entries.len() as u64, out);
-            for entry in entries {
-                encode_into(&entry.key, out);
-                encode_into(&entry.value, out);
+            Value::Text(s) => {
+                write_head(3, s.len() as u64, out);
+                out.extend_from_slice(s.as_bytes());
             }
+            Value::Array(arr) => {
+                write_head(4, arr.len() as u64, out);
+                for v in arr.iter().rev() {
+                    stack.push(v);
+                }
+            }
+            Value::Map(entries) => {
+                write_head(5, entries.len() as u64, out);
+                for entry in entries.iter().rev() {
+                    stack.push(&entry.value);
+                    stack.push(&entry.key);
+                }
+            }
+            Value::Bool(false) => out.push(0xF4),
+            Value::Bool(true) => out.push(0xF5),
+            Value::Null => out.push(0xF6),
         }
-        Value::Bool(false) => out.push(0xF4),
-        Value::Bool(true) => out.push(0xF5),
-        Value::Null => out.push(0xF6),
     }
 }
 
@@ -284,6 +311,7 @@ pub fn text_map(pairs: Vec<(&str, Value)>) -> Value {
     Value::Map(entries)
 }
 
+/// Deepest nesting of arrays and maps that is accepted.
 pub const MAX_DEPTH: usize = 64;
 
 /// Decode one item; see the module documentation for its bounds.
@@ -458,20 +486,73 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// Exact encoded size without allocating or serializing.
+/// Exact encoded size without allocating or serializing (for scalars) and
+/// without unbounded recursion for arbitrarily nested containers.
 pub fn encoded_len(value: &Value) -> usize {
     match value {
-        Value::Uint(n) | Value::NInt(n) => head_len(*n),
-        Value::Bytes(b) => head_len(b.len() as u64) + b.len(),
-        Value::Text(s) => head_len(s.len() as u64) + s.len(),
-        Value::Array(a) => head_len(a.len() as u64) + a.iter().map(encoded_len).sum::<usize>(),
-        Value::Map(a) => {
-            head_len(a.len() as u64)
-                + a.iter()
-                    .map(|e| encoded_len(&e.key) + encoded_len(&e.value))
-                    .sum::<usize>()
+        Value::Uint(n) | Value::NInt(n) => return head_len(*n),
+        Value::Bytes(b) => return head_len(b.len() as u64) + b.len(),
+        Value::Text(s) => return head_len(s.len() as u64) + s.len(),
+        Value::Bool(_) | Value::Null => return 1,
+        Value::Array(_) | Value::Map(_) => {}
+    }
+    let mut total = 0usize;
+    let mut stack = vec![value];
+    while let Some(current) = stack.pop() {
+        match current {
+            Value::Uint(n) | Value::NInt(n) => total = total.saturating_add(head_len(*n)),
+            Value::Bytes(b) => total = total.saturating_add(head_len(b.len() as u64) + b.len()),
+            Value::Text(s) => total = total.saturating_add(head_len(s.len() as u64) + s.len()),
+            Value::Array(a) => {
+                total = total.saturating_add(head_len(a.len() as u64));
+                stack.extend(a.iter());
+            }
+            Value::Map(a) => {
+                total = total.saturating_add(head_len(a.len() as u64));
+                for entry in a {
+                    stack.push(&entry.key);
+                    stack.push(&entry.value);
+                }
+            }
+            Value::Bool(_) | Value::Null => total = total.saturating_add(1),
         }
-        _ => 1,
+    }
+    total
+}
+
+/// Exact encoded size enforcing [`MAX_DEPTH`] and overflow checks before any
+/// output allocation.
+pub(crate) fn checked_encoded_len(value: &Value, depth: usize) -> Result<usize> {
+    match value {
+        Value::Uint(n) | Value::NInt(n) => Ok(head_len(*n)),
+        Value::Bytes(b) => head_len(b.len() as u64)
+            .checked_add(b.len())
+            .ok_or(Error::Limit("CBOR bytes")),
+        Value::Text(s) => head_len(s.len() as u64)
+            .checked_add(s.len())
+            .ok_or(Error::Limit("CBOR bytes")),
+        Value::Array(a) => {
+            nesting(depth)?;
+            let mut total = head_len(a.len() as u64);
+            for item in a {
+                total = total
+                    .checked_add(checked_encoded_len(item, depth + 1)?)
+                    .ok_or(Error::Limit("CBOR bytes"))?;
+            }
+            Ok(total)
+        }
+        Value::Map(a) => {
+            nesting(depth)?;
+            let mut total = head_len(a.len() as u64);
+            for entry in a {
+                total = total
+                    .checked_add(checked_encoded_len(&entry.key, depth + 1)?)
+                    .and_then(|n| n.checked_add(checked_encoded_len(&entry.value, depth + 1).ok()?))
+                    .ok_or(Error::Limit("CBOR bytes"))?;
+            }
+            Ok(total)
+        }
+        Value::Bool(_) | Value::Null => Ok(1),
     }
 }
 
@@ -625,5 +706,54 @@ mod tests {
         assert_eq!(head_at(&[0x19, 1, 0], 0).unwrap(), (0, 256, 3));
         assert!(head_at(&[0x19, 0, 1], 0).is_err());
         assert!(head_at(&[0xf6], 0).is_err());
+    }
+
+    #[test]
+    fn deep_values_never_overflow_and_tampered_map_entries_and_raw_bytes_are_rejected() {
+        // Construct a value deeply nested past MAX_DEPTH (would blow stack in
+        // recursive encoded_len if unbounded).
+        let mut deep = Value::Null;
+        for _ in 0..2000 {
+            deep = Value::Array(vec![deep]);
+        }
+        assert_eq!(encoded_len(&deep), 2001);
+        assert!(matches!(deep.encode(), Err(Error::Limit("CBOR nesting"))));
+        // Drop iteratively to avoid Drop stack overflow on deep test value.
+        while let Value::Array(mut items) = deep {
+            deep = items.pop().unwrap_or(Value::Null);
+        }
+
+        // Tampered MapEntry.key_bytes must not leak invalid CBOR bytes.
+        let tampered = Value::Map(vec![MapEntry {
+            key: Value::text("ok"),
+            key_bytes: vec![0xff, 0xff],
+            value: Value::Uint(7),
+        }]);
+        let encoded = tampered.encode().unwrap();
+        assert_eq!(
+            decode(&encoded).unwrap(),
+            Value::map([("ok", Value::Uint(7))])
+        );
+
+        // write_with_raw must reject invalid, trailing, or over-nested raw CBOR.
+        let host = Value::map([("fields", Value::Null)]);
+        assert!(
+            host.write_with_raw(&mut Vec::new(), 0, "fields", &[0xff])
+                .is_err()
+        );
+        assert!(
+            host.write_with_raw(&mut Vec::new(), 0, "fields", &[0xf6, 0xf6])
+                .is_err()
+        );
+        let mut nested = Value::Null;
+        for _ in 0..MAX_DEPTH {
+            nested = Value::array([nested]);
+        }
+        let nested_raw = nested.encode().unwrap();
+        // Valid at depth 0, invalid at depth 1 (inside host map).
+        assert!(
+            host.write_with_raw(&mut Vec::new(), 0, "fields", &nested_raw)
+                .is_err()
+        );
     }
 }

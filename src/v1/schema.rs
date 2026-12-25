@@ -104,6 +104,9 @@ fn metadata(item: Item<'_>, kind: u64) -> Result<()> {
     }
     Ok(())
 }
+/// Check the body of a core object against its schema. Other kinds always pass.
+/// This does not look at children.
+#[inline]
 pub fn validate_core_object(object: &CanonicalObject) -> Result<()> {
     validate_core_shape(
         object.kind,
@@ -112,6 +115,7 @@ pub fn validate_core_object(object: &CanonicalObject) -> Result<()> {
         object.children.len(),
     )
 }
+#[inline]
 pub(crate) fn validate_core_shape(
     kind: u16,
     version_number: u16,
@@ -129,6 +133,17 @@ pub(crate) fn validate_core_shape(
     if !(1..=9).contains(&kind) {
         return Ok(());
     }
+    validate_core_kind(kind, version_number, bytes, child_count, canonical_len)
+}
+
+#[inline(never)]
+fn validate_core_kind(
+    kind: u16,
+    version_number: u16,
+    bytes: &[u8],
+    child_count: usize,
+    canonical_len: usize,
+) -> Result<()> {
     if version_number != 1 {
         return Err(Error::Unsupported(format!(
             "core kind {} schema {}",
@@ -454,6 +469,33 @@ pub(crate) fn profile_root_payload<'a>(
         return Err(corrupt("profile declaration root binding mismatch"));
     }
     payload.bytes()
+}
+
+/// Cryptographic summary of a `kind=8, version=1` profile root header
+/// (`[namespace, "root", version, bytes]`), or `None` if the frame is not a
+/// well-formed profile root. Lets single-pass and parallel validators check
+/// `CoreRole::Profile` bindings without re-reading or re-decompressing `kind=8`
+/// frames across multiple referencing snapshots.
+pub(crate) fn profile_root_digest(kind: u16, version: u16, body: &[u8]) -> Option<[u8; 32]> {
+    if kind != 8 || version != 1 {
+        return None;
+    }
+    let [n, t, v, payload] = cbor_view::admitted(body).ok()?.fields().ok()?;
+    let namespace = n.text().ok()?;
+    if t.text().ok()? != "root" {
+        return None;
+    }
+    let ver = v.uint().ok()?;
+    let _ = payload.bytes().ok()?;
+    Some(profile_binding_digest(namespace, ver))
+}
+
+pub(crate) fn profile_binding_digest(namespace: &str, version: u64) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_derive_key("SAC1/profile-binding-internal");
+    hasher.update(&(namespace.len() as u64).to_le_bytes());
+    hasher.update(namespace.as_bytes());
+    hasher.update(&version.to_le_bytes());
+    *hasher.finalize().as_bytes()
 }
 
 pub(crate) fn visit_core_roles(

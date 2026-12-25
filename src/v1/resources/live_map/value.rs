@@ -4,12 +4,17 @@ use super::*;
 pub enum Value {
     Inline(Vec<u8>),
     Blob { length: usize, reference: ObjectRef },
+    Tombstone,
 }
 impl Value {
+    pub(crate) fn is_tombstone(&self) -> bool {
+        matches!(self, Self::Tombstone)
+    }
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::Inline(bytes) => bytes.len(),
             Self::Blob { length, .. } => *length,
+            Self::Tombstone => 0,
         }
     }
     pub(crate) fn validate<S: ObjectStore + ?Sized>(&self, store: &S) -> Result<()> {
@@ -39,6 +44,7 @@ impl Value {
                 }
                 Ok(object.bytes.clone())
             }
+            Self::Tombstone => Err(bad("cannot read tombstone value")),
         }
     }
 }

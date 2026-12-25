@@ -1,6 +1,7 @@
 //! Borrowed deterministic CBOR; no heap allocation or owned value tree.
 use super::cbor::MAX_DEPTH;
 use super::{Error, Result, corrupt};
+/// One value of an encoded document, read without copying.
 #[derive(Clone, Copy, Debug)]
 pub struct Item<'a> {
     encoded: &'a [u8],
@@ -8,6 +9,7 @@ pub struct Item<'a> {
     major: u8,
     argument: u64,
 }
+/// Check that `bytes` are one value in deterministic CBOR, and view it.
 pub fn view(bytes: &[u8]) -> Result<Item<'_>> {
     // Each item occupies at least one byte, so the input bounds the count.
     let mut remaining = bytes.len();
@@ -314,9 +316,11 @@ fn prefix(bytes: &[u8]) -> Result<Item<'_>> {
     })
 }
 impl<'a> Item<'a> {
+    /// The encoding of this value.
     pub fn encoded(self) -> &'a [u8] {
         self.encoded
     }
+    /// The value of an unsigned integer.
     pub fn uint(self) -> Result<u64> {
         if self.major == 0 {
             Ok(self.argument)
@@ -324,6 +328,8 @@ impl<'a> Item<'a> {
             Err(corrupt("expected unsigned integer"))
         }
     }
+    /// The value of an integer: whether it is negative, and its encoded
+    /// argument `n`. A negative integer is `-1 - n`.
     pub fn integer(self) -> Result<(bool, u64)> {
         if self.major <= 1 {
             Ok((self.major == 1, self.argument))
@@ -331,6 +337,7 @@ impl<'a> Item<'a> {
             Err(corrupt("expected integer"))
         }
     }
+    /// The content of a byte string.
     pub fn bytes(self) -> Result<&'a [u8]> {
         if self.major == 2 {
             Ok(&self.encoded[self.head..])
@@ -338,15 +345,18 @@ impl<'a> Item<'a> {
             Err(corrupt("expected byte string"))
         }
     }
+    /// The content of a text.
     pub fn text(self) -> Result<&'a str> {
         if self.major != 3 {
             return Err(corrupt("expected text"));
         }
         std::str::from_utf8(&self.encoded[self.head..]).map_err(|_| corrupt("CBOR UTF-8"))
     }
+    /// Whether the value is null.
     pub fn is_null(self) -> bool {
         self.major == 7 && self.argument == 22
     }
+    /// The value of a boolean.
     pub fn boolean(self) -> Result<bool> {
         match (self.major, self.argument) {
             (7, 20) => Ok(false),
@@ -354,6 +364,7 @@ impl<'a> Item<'a> {
             _ => Err(corrupt("expected boolean")),
         }
     }
+    /// The elements of an array.
     pub fn array(self) -> Result<Items<'a>> {
         if self.major != 4 {
             return Err(corrupt("expected array"));
@@ -372,6 +383,7 @@ impl<'a> Item<'a> {
         }
         iter.next().ok_or_else(|| corrupt("core array shape"))?
     }
+    /// The elements of an array that must have exactly `N` of them.
     pub fn fields<const N: usize>(self) -> Result<[Item<'a>; N]> {
         let mut iter = self.array()?;
         if iter.len() != N {
@@ -383,6 +395,7 @@ impl<'a> Item<'a> {
         }
         Ok(fields)
     }
+    /// The entries of a map.
     pub fn map(self) -> Result<Pairs<'a>> {
         if self.major != 5 {
             return Err(corrupt("expected map"));
@@ -393,6 +406,7 @@ impl<'a> Item<'a> {
         }))
     }
 }
+/// Iterates over the elements of an array.
 pub struct Items<'a> {
     bytes: &'a [u8],
     remaining: usize,
@@ -428,6 +442,7 @@ impl<'a> Iterator for Items<'a> {
     }
 }
 impl ExactSizeIterator for Items<'_> {}
+/// Iterates over the keys and values of a map, in their encoded order.
 pub struct Pairs<'a>(Items<'a>);
 impl<'a> Iterator for Pairs<'a> {
     type Item = Result<(Item<'a>, Item<'a>)>;

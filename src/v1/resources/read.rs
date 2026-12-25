@@ -2,34 +2,58 @@ use super::tree::{self, Entry, EntryData, FileData};
 use super::*;
 use std::io::Write;
 
+/// Proof that a complete directory was checked. It is valid for the same store
+/// only.
 #[derive(Clone, Debug)]
 pub struct DirectoryValidated {
     root: ObjectRef,
     source: usize,
 }
+/// The result of a lookup, and how certain an absence is.
 #[derive(Clone, Debug)]
 pub enum Lookup {
+    /// The entry exists.
     Found {
+        /// The entry.
         entry: ResourceEntry,
+        /// Whether the whole directory was checked, and not only the way to
+        /// this entry.
         directory_validated: bool,
     },
+    /// No entry was found, but damage could hide one.
+    /// [`ArchiveReader::validate_directory`] makes sure.
     NoMatchUnverified,
+    /// The checked directory has no such entry.
     NotFound,
 }
+/// What a verification covered. Each check is reported on its own, because none
+/// implies another.
 #[derive(Clone, Debug, Default)]
 pub struct VerificationReport {
+    /// Identity of the snapshot.
     pub snapshot_id: [u8; 32],
+    /// Whether the snapshot is the one that the file selects.
     pub root_admitted: bool,
+    /// Whether the content of every file was read and checked.
     pub content_verified: bool,
+    /// Whether every stored byte was checked.
     pub physical_checked: bool,
+    /// Whether the core relationships of all objects were checked.
     pub core_checked: bool,
+    /// Whether an application profile was checked.
     pub profile_checked: bool,
+    /// Whether a publisher was accepted. Integrity alone never sets this.
     pub trusted: bool,
+    /// Entries of all kinds.
     pub entries: u64,
+    /// Regular files.
     pub files: u64,
+    /// Sum of the file lengths.
     pub logical_bytes: u64,
 }
 
+/// Reads the resource tree of a snapshot. Every object that it touches is
+/// authenticated.
 pub struct ArchiveReader<'a, S: ObjectStore + ?Sized> {
     pub(crate) store: &'a S,
     pub(crate) snapshot: ObjectRef,
@@ -39,7 +63,79 @@ pub struct ArchiveReader<'a, S: ObjectStore + ?Sized> {
     // Row positions of the directory pages that lookups have examined.
     pub(crate) rows: std::sync::Mutex<super::pages::RowIndexes>,
 }
+/// An intact archive holds nothing at the requested path. Reading methods
+/// return this inside `Error::Io` with `ErrorKind::NotFound`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoSuchResource {
+    path: String,
+}
+impl NoSuchResource {
+    /// The path, with invalid UTF-8 replaced.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+    /// Find this cause in an error, if it is the cause.
+    pub fn cause_of(error: &Error) -> Option<&Self> {
+        match error {
+            Error::Io(error) => error.get_ref()?.downcast_ref(),
+            _ => None,
+        }
+    }
+}
+impl std::fmt::Display for NoSuchResource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "the archive has no resource {:?}", self.path)
+    }
+}
+impl std::error::Error for NoSuchResource {}
+fn no_resource(path: &[Vec<u8>]) -> Error {
+    let path = String::from_utf8_lossy(&path.join(&b'/')).into_owned();
+    Error::Io(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        NoSuchResource { path },
+    ))
+}
+
+/// Reusable path buffer for zero-copy directory tree walks (`visit_views_with_budget`).
+/// Holds all active path component bytes in one flat allocation plus component end offsets.
+#[cfg(all(feature = "native", any(unix, windows)))]
+#[derive(Default)]
+pub(crate) struct BorrowedPath {
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
+}
+#[cfg(all(feature = "native", any(unix, windows)))]
+impl BorrowedPath {
+    pub fn push(&mut self, name: &[u8]) {
+        self.bytes.extend_from_slice(name);
+        self.ends.push(self.bytes.len());
+    }
+    pub fn pop(&mut self) {
+        self.ends.pop();
+        let new_len = self.ends.last().copied().unwrap_or(0);
+        self.bytes.truncate(new_len);
+    }
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+    pub fn component(&self, idx: usize) -> &[u8] {
+        let start = if idx == 0 { 0 } else { self.ends[idx - 1] };
+        &self.bytes[start..self.ends[idx]]
+    }
+    pub fn last(&self) -> &[u8] {
+        self.component(self.ends.len() - 1)
+    }
+    pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        (0..self.ends.len()).map(|i| self.component(i))
+    }
+    pub fn to_resource_path(&self) -> ResourcePath {
+        self.iter().map(<[u8]>::to_vec).collect()
+    }
+}
+
 impl<'a, S: ObjectStore + ?Sized> ArchiveReader<'a, S> {
+    /// Open a snapshot of `store`. Its root is checked now, and the rest when
+    /// it is read.
     pub fn open(store: &'a S, snapshot: ObjectRef, limits: Limits) -> Result<Self> {
         let parts = crate::profiles::SnapshotProfiles::discover(store, snapshot, &limits)?;
         parts.require_core_support()?;
@@ -52,6 +148,26 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveReader<'a, S> {
             rows: Default::default(),
         })
     }
+    /// Open using an already-admitted directory root for `snapshot`, avoiding
+    /// re-decoding the snapshot object on every lookup.
+    #[cfg(feature = "native")]
+    pub(crate) fn from_directory_ref(
+        store: &'a S,
+        snapshot: ObjectRef,
+        directory: ObjectRef,
+        has_profiles: bool,
+        limits: Limits,
+    ) -> Self {
+        Self {
+            store,
+            snapshot,
+            directory,
+            has_profiles,
+            limits,
+            rows: Default::default(),
+        }
+    }
+    /// The snapshot.
     pub fn snapshot(&self) -> ObjectRef {
         self.snapshot
     }
@@ -59,12 +175,15 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveReader<'a, S> {
     pub fn store(&self) -> &'a S {
         self.store
     }
+    /// The root directory.
     pub fn directory_root(&self) -> ObjectRef {
         self.directory
     }
+    /// The limits of each operation.
     pub fn limits(&self) -> &Limits {
         &self.limits
     }
+    /// Look up an entry of any kind by its path.
     pub fn lookup(&self, path: &[Vec<u8>]) -> Result<Lookup> {
         let mut budget = Budget::new(self.limits.clone());
         match self.find(path, &mut budget)? {
@@ -113,7 +232,7 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveReader<'a, S> {
         } else {
             let entry = self
                 .find_shared(path, &mut budget)?
-                .ok_or_else(|| corrupt("directory route has no match"))?;
+                .ok_or_else(|| no_resource(path))?;
             let [_, kind, _, value] = entry.fields()?;
             if kind.uint()? != 1 {
                 return Err(corrupt("expected directory"));
@@ -128,6 +247,7 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveReader<'a, S> {
             &mut |name, entry| visit(name, entry.map(|entry| ResourceView { entry })),
         )
     }
+    /// Check a complete directory, so that a later lookup can prove an absence.
     pub fn validate_directory(&self, path: &[Vec<u8>]) -> Result<DirectoryValidated> {
         let mut budget = Budget::new(self.limits.clone());
         let root = if path.is_empty() {
@@ -135,7 +255,7 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveReader<'a, S> {
         } else {
             let entry = self
                 .find(path, &mut budget)?
-                .ok_or_else(|| corrupt("directory route has no match"))?;
+                .ok_or_else(|| no_resource(path))?;
             match entry.data {
                 EntryData::Directory(r) => r,
                 _ => return Err(corrupt("expected directory")),
@@ -147,6 +267,7 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveReader<'a, S> {
             source: self.source_id(),
         })
     }
+    /// Look up a name in a checked directory. A miss is certain.
     pub fn lookup_validated(&self, directory: &DirectoryValidated, name: &[u8]) -> Result<Lookup> {
         check_key(name)?;
         if directory.source != self.source_id() {
@@ -213,7 +334,7 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveReader<'a, S> {
         let mut budget = Budget::new(self.limits.clone());
         let entry = self
             .find_shared(path, &mut budget)?
-            .ok_or_else(|| corrupt("resource route has no match"))?;
+            .ok_or_else(|| no_resource(path))?;
         self.read_shared(
             &entry,
             offset,
@@ -221,6 +342,31 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveReader<'a, S> {
             &mut &mut *output,
             &mut budget,
         )
+    }
+    /// Stream a byte range of one file directly to `output` with bounded
+    /// memory. When `length` is `None`, reads from `offset` through EOF.
+    pub fn read_range_to<W: Write>(
+        &self,
+        path: &[Vec<u8>],
+        offset: u64,
+        length: Option<u64>,
+        output: &mut W,
+    ) -> Result<()> {
+        let mut budget = Budget::new(self.limits.clone());
+        let entry = self
+            .find_shared(path, &mut budget)?
+            .ok_or_else(|| no_resource(path))?;
+        let [_, kind, _, value] = entry.fields()?;
+        if kind.uint()? != 0 {
+            return Err(corrupt("expected regular file"));
+        }
+        let file_length = value.fields::<3>()?[0].uint()?;
+        if offset > file_length {
+            return Err(corrupt("requested range beyond file"));
+        }
+        let length = length.unwrap_or(file_length - offset);
+        budget.entry(length)?;
+        self.read_shared(&entry, offset, length, output, &mut budget)
     }
     fn read_shared<W: Write>(
         &self,
@@ -259,6 +405,8 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveReader<'a, S> {
         Ok(())
     }
 
+    /// Every entry, in the order of [`Self::visit_entries`]. Use that method
+    /// for large archives.
     pub fn list(&self) -> Result<Vec<ResourceEntry>> {
         let mut result = Vec::new();
         let mut resident = 0usize;
@@ -315,6 +463,108 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveReader<'a, S> {
             visitor(entry.public(path.to_vec()), budget)
         })
     }
+    /// Zero-copy recursive directory walk yielding borrowed [`EntryView`] rows
+    /// and a reusable [`BorrowedPath`] buffer without per-entry heap allocations.
+    #[cfg(all(feature = "native", any(unix, windows)))]
+    pub(crate) fn visit_views_with_budget<
+        F: FnMut(&BorrowedPath, super::pages::EntryView<'_>, &mut Budget) -> Result<()>,
+    >(
+        &self,
+        budget: &mut Budget,
+        reserve: bool,
+        visitor: &mut F,
+    ) -> Result<()> {
+        let mut path = BorrowedPath::default();
+        self.visit_tree_views(self.directory, &mut path, budget, reserve, visitor)
+    }
+    #[cfg(all(feature = "native", any(unix, windows)))]
+    fn visit_tree_views<
+        F: FnMut(&BorrowedPath, super::pages::EntryView<'_>, &mut Budget) -> Result<()>,
+    >(
+        &self,
+        root: ObjectRef,
+        path: &mut BorrowedPath,
+        budget: &mut Budget,
+        reserve: bool,
+        visitor: &mut F,
+    ) -> Result<()> {
+        budget.depth(path.len())?;
+        // Each active level borrows at most one canonical directory page (<= 128 KiB).
+        budget.memory((path.len() + 1).saturating_mul(DIRECTORY_LEAF_LIMIT))?;
+        self.walk_directory_view(root, None, None, None, budget, 0, &mut |entry, budget| {
+            let [name, kind, _, value] = entry.fields()?;
+            let name = name.bytes()?;
+            let kind = kind.uint()?;
+            let (logical, child) = match kind {
+                0 => (value.fields::<3>()?[0].uint()?, None),
+                1 => (0, Some(entry.child(value)?)),
+                2 => (0, None),
+                _ => return Err(corrupt("directory type")),
+            };
+            path.push(name);
+            if reserve {
+                budget.entry(logical)?;
+            }
+            visitor(path, entry, budget)?;
+            if let Some(child) = child {
+                self.visit_tree_views(child, path, budget, reserve, visitor)?;
+            }
+            path.pop();
+            Ok(())
+        })
+    }
+    /// Validate the root directory in a single borrowed pass, invoking `visitor`
+    /// on each authenticated entry row without allocating owned `Entry` values.
+    pub(crate) fn validate_root_entries_with<F>(
+        &self,
+        visitor: &mut F,
+    ) -> Result<DirectoryValidated>
+    where
+        F: FnMut(super::pages::EntryView<'_>, &mut Budget) -> Result<()>,
+    {
+        let mut budget = Budget::new(self.limits.clone());
+        self.walk_directory_view(self.directory, None, None, None, &mut budget, 0, visitor)?;
+        Ok(DirectoryValidated {
+            root: self.directory,
+            source: self.source_id(),
+        })
+    }
+    pub(crate) fn read_entry_view<W: Write>(
+        &self,
+        entry: super::pages::EntryView<'_>,
+        offset: u64,
+        length: u64,
+        output: &mut W,
+        budget: &mut Budget,
+    ) -> Result<()> {
+        let [_, kind, _, value] = entry.fields()?;
+        if kind.uint()? != 0 {
+            return Err(corrupt("expected regular file"));
+        }
+        let [file_length, storage, data] = value.fields::<3>()?;
+        let file_length = file_length.uint()?;
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| corrupt("requested range overflow"))?;
+        if end > file_length {
+            return Err(corrupt("requested range beyond file"));
+        }
+        if storage.uint()? == 0 {
+            output.write_all(&data.bytes()?[offset as usize..end as usize])?;
+        } else {
+            self.extents(
+                entry.child(data)?,
+                file_length,
+                None,
+                offset,
+                end,
+                Some(output),
+                budget,
+                0,
+            )?;
+        }
+        Ok(())
+    }
     /// Internal consumers retain the storage tuple already authenticated by the
     /// directory walk instead of reparsing a directory route for every file.
     pub(crate) fn visit_raw_with_budget<
@@ -336,7 +586,7 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveReader<'a, S> {
         visitor: &mut F,
     ) -> Result<()> {
         budget.depth(path.len())?;
-        budget.memory((path.len() + 1).saturating_mul(DIRECTORY_LEAF_LIMIT * 4))?;
+        budget.memory((path.len() + 1).saturating_mul(DIRECTORY_LEAF_LIMIT))?;
         self.walk_directory(root, None, None, None, budget, 0, &mut |entry, budget| {
             path.push(entry.name.clone());
             let logical = match &entry.data {
@@ -486,6 +736,7 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveReader<'a, S> {
             Ok(())
         })
     }
+    /// Read `length` bytes of a file. The range must lie within the file.
     pub fn read_range(&self, path: &[Vec<u8>], offset: u64, length: usize) -> Result<Vec<u8>> {
         if length > self.limits.max_memory_bytes / 2 {
             return Err(Error::Limit("range output memory"));
@@ -493,7 +744,7 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveReader<'a, S> {
         let mut budget = Budget::new(self.limits.clone());
         let entry = self
             .find(path, &mut budget)?
-            .ok_or_else(|| corrupt("resource route has no match"))?;
+            .ok_or_else(|| no_resource(path))?;
         let mut output = Vec::with_capacity(length);
         self.read_entry(&entry, offset, length as u64, &mut output, &mut budget)?;
         Ok(output)
@@ -522,11 +773,12 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveReader<'a, S> {
         self.read_entry(&entry, 0, *length, &mut output, &mut budget)?;
         Ok(Some((entry.public(path.to_vec()), output)))
     }
+    /// Write a complete file to `output`, without holding it in memory.
     pub fn read_to<W: Write>(&self, path: &[Vec<u8>], output: &mut W) -> Result<()> {
         let mut budget = Budget::new(self.limits.clone());
         let entry = self
             .find_shared(path, &mut budget)?
-            .ok_or_else(|| corrupt("resource route has no match"))?;
+            .ok_or_else(|| no_resource(path))?;
         let [_, kind, _, value] = entry.fields()?;
         if kind.uint()? != 0 {
             return Err(corrupt("expected regular file"));
@@ -716,6 +968,8 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveReader<'a, S> {
     pub fn verify(&self) -> Result<VerificationReport> {
         self.verify_from(self.snapshot, Budget::new(self.limits.clone()))
     }
+    /// Check everything that a commit reaches: objects, relationships and
+    /// resources.
     pub fn verify_commit(&self, commit: ObjectRef) -> Result<VerificationReport> {
         let mut budget = Budget::new(self.limits.clone());
         self.check_commit(commit, &mut budget)?;
@@ -790,7 +1044,7 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveReader<'a, S> {
         report: &mut VerificationReport,
     ) -> Result<()> {
         budget.depth(depth)?;
-        budget.memory((depth + 1).saturating_mul(DIRECTORY_LEAF_LIMIT * 4))?;
+        budget.memory((depth + 1).saturating_mul(DIRECTORY_LEAF_LIMIT))?;
         self.walk_directory_view(root, None, None, None, budget, 0, &mut |entry, budget| {
             let [_, kind, _, value] = entry.fields()?;
             let kind = kind.uint()?;
@@ -939,6 +1193,7 @@ pub struct VisitedFile<'r, 'a, S: ObjectStore + ?Sized> {
     data: &'r FileData,
 }
 impl<S: ObjectStore + ?Sized> VisitedFile<'_, '_, S> {
+    /// How the file is stored.
     pub fn contents(&self) -> FileContents<'_> {
         match self.data {
             FileData::Inline(bytes) => FileContents::Inline(bytes),
@@ -948,6 +1203,7 @@ impl<S: ObjectStore + ?Sized> VisitedFile<'_, '_, S> {
             },
         }
     }
+    /// Read the file if it has at most `max_bytes`.
     pub fn read_bounded(&self, max_bytes: usize) -> Result<Vec<u8>> {
         let length = usize::try_from(self.length).map_err(|_| Error::Limit("file length"))?;
         if length > max_bytes.min(self.reader.limits.max_memory_bytes / 2) {
@@ -974,11 +1230,13 @@ pub struct ResourceView {
     entry: super::pages::SharedEntry,
 }
 impl ResourceView {
+    /// The last name of the path.
     pub fn name(&self) -> &[u8] {
         self.entry.fields().expect("admitted entry")[0]
             .bytes()
             .expect("admitted name")
     }
+    /// What the entry is.
     pub fn kind(&self) -> EntryKind {
         match self.entry.fields().expect("admitted entry")[1]
             .uint()
@@ -990,9 +1248,11 @@ impl ResourceView {
             _ => unreachable!("admitted kind"),
         }
     }
+    /// Recorded attributes, still encoded.
     pub fn metadata(&self) -> crate::v1::cbor_view::Item<'_> {
         self.entry.fields().expect("admitted entry")[2]
     }
+    /// Length of a file.
     pub fn file_length(&self) -> Option<u64> {
         (self.kind() == EntryKind::File).then(|| {
             self.entry.fields().expect("admitted entry")[3]
@@ -1020,6 +1280,7 @@ impl ResourceView {
             _ => return Err(corrupt("unknown file storage")),
         }))
     }
+    /// The target of a symbolic link.
     pub fn link_target(&self) -> Option<&[u8]> {
         (self.kind() == EntryKind::Symlink).then(|| {
             self.entry.fields().expect("admitted entry")[3]
@@ -1029,15 +1290,18 @@ impl ResourceView {
     }
 }
 impl<S: ObjectStore + ?Sized> OpenedFile<'_, '_, S> {
+    /// Length of the file.
     pub fn len(&self) -> u64 {
         self.entry
             .fields()
             .and_then(|f| f[3].fields::<3>()?[0].uint())
             .expect("admitted file")
     }
+    /// Whether the file has no bytes.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    /// Fill `output` from `offset`. The range must lie within the file.
     pub fn read_into(&self, offset: u64, output: &mut [u8]) -> Result<()> {
         let mut budget = Budget::new(self.archive.limits.clone());
         self.archive.read_shared(
@@ -1048,6 +1312,7 @@ impl<S: ObjectStore + ?Sized> OpenedFile<'_, '_, S> {
             &mut budget,
         )
     }
+    /// Write the complete file to `output`.
     pub fn read_to<W: Write>(&self, output: &mut W) -> Result<()> {
         let mut budget = Budget::new(self.archive.limits.clone());
         budget.entry(self.len())?;

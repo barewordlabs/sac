@@ -501,6 +501,149 @@ where
     }
 }
 
+/// The entries of one directory in name order, from any name on. It retains one
+/// authenticated page for each level of the tree, and reads the next one only
+/// when it gets there.
+#[cfg(feature = "native")]
+pub(crate) struct Cursor {
+    from: Vec<u8>,
+    levels: Vec<Level>,
+}
+#[cfg(feature = "native")]
+struct Level {
+    page: ObjectRef,
+    object: Arc<CanonicalObject>,
+    height: u64,
+    /// The start of each row and the end of the last one.
+    rows: Vec<u32>,
+    next: usize,
+    /// All names in the page are greater.
+    lower: Option<Vec<u8>>,
+}
+#[cfg(feature = "native")]
+impl Cursor {
+    pub fn new<S: ObjectStore + ?Sized>(
+        store: &S,
+        root: ObjectRef,
+        from: Vec<u8>,
+        budget: &mut Budget,
+    ) -> Result<Self> {
+        let mut cursor = Self {
+            from,
+            levels: Vec::new(),
+        };
+        cursor.open(store, root, None, None, None, budget)?;
+        Ok(cursor)
+    }
+
+    fn open<S: ObjectStore + ?Sized>(
+        &mut self,
+        store: &S,
+        page: ObjectRef,
+        expected: Option<u64>,
+        lower: Option<Vec<u8>>,
+        upper: Option<&[u8]>,
+        budget: &mut Budget,
+    ) -> Result<()> {
+        budget.edge()?;
+        let object = budget.get(store, page)?;
+        if object.version != 1 {
+            return Err(Error::Unsupported("directory schema".into()));
+        }
+        let body = cbor_view::admitted(&object.bytes)?;
+        let (height, items, fields) = match object.kind {
+            3 => (0, body.array()?, 4),
+            4 => {
+                let [height, rows] = body.fields()?;
+                let height = height.uint()?;
+                if !(1..=16).contains(&height) {
+                    return Err(corrupt("directory branch height"));
+                }
+                (height, rows.array()?, 2)
+            }
+            _ => return Err(corrupt("expected directory node")),
+        };
+        if expected.is_some_and(|expected| expected != height) {
+            return Err(corrupt("directory height mismatch"));
+        }
+        let base = object.bytes.as_ptr() as usize;
+        let mut rows = Vec::with_capacity(items.len() + 1);
+        let mut previous = lower.as_deref();
+        let mut next = 0;
+        let mut end = 0;
+        for row in items {
+            let row = row?;
+            let key = row.first_field(fields)?.bytes()?;
+            if previous.is_some_and(|previous| previous >= key) {
+                return Err(corrupt("directory interval mismatch"));
+            }
+            previous = Some(key);
+            next += usize::from(key < self.from.as_slice());
+            let start = row.encoded().as_ptr() as usize - base;
+            rows.push(start as u32);
+            end = start + row.encoded().len();
+        }
+        if rows.is_empty() && (height > 0 || upper.is_some())
+            || upper.is_some_and(|upper| previous != Some(upper))
+        {
+            return Err(corrupt("directory interval mismatch"));
+        }
+        rows.push(end as u32);
+        self.levels.push(Level {
+            page,
+            object,
+            height,
+            rows,
+            next,
+            lower,
+        });
+        Ok(())
+    }
+
+    pub fn next<S: ObjectStore + ?Sized>(
+        &mut self,
+        store: &S,
+        budget: &mut Budget,
+    ) -> Result<Option<SharedEntry>> {
+        loop {
+            let Some(level) = self.levels.last_mut() else {
+                return Ok(None);
+            };
+            let row = level.next;
+            if row + 1 >= level.rows.len() {
+                self.levels.pop();
+                continue;
+            }
+            level.next += 1;
+            if level.height == 0 {
+                return Ok(Some(SharedEntry {
+                    object: level.object.clone(),
+                    row: level.rows[row] as usize..level.rows[row + 1] as usize,
+                }));
+            }
+            let [upper, child] = indexed_row(&level.object, &level.rows, row)?.fields()?;
+            let upper = upper.bytes()?.to_vec();
+            let child = *level
+                .object
+                .children
+                .get(usize::try_from(child.uint()?).map_err(|_| corrupt("child index"))?)
+                .ok_or_else(|| corrupt("child index"))?;
+            budget.check_reference(level.page, child)?;
+            let lower = match row {
+                0 => level.lower.clone(),
+                row => Some(
+                    indexed_row(&level.object, &level.rows, row - 1)?
+                        .first_field(2)?
+                        .bytes()?
+                        .to_vec(),
+                ),
+            };
+            let height = level.height - 1;
+            self.open(store, child, Some(height), lower, Some(&upper), budget)?;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -964,3 +964,77 @@ fn borrowed_file_storage_descriptors_preserve_inline_and_extent_identity() {
         matches!(view.file_contents().unwrap(),Some(FileContents::Extents{root:r,..}) if r==root)
     );
 }
+
+#[cfg(feature = "native")]
+#[test]
+fn deep_directory_tree_extracts_with_bounded_file_descriptors() {
+    let mut store = MemoryStore::sealed();
+    let mut builder = ArchiveBuilder::new(&mut store);
+    let mut components: Vec<Vec<u8>> = Vec::with_capacity(121);
+    for depth in 0..120u32 {
+        components.push(format!("d{depth}").into_bytes());
+    }
+    components.push(b"leaf.txt".to_vec());
+    builder.add_file(&components, b"deep-payload-ok").unwrap();
+    let snapshot = builder.finish().unwrap();
+    let reader = ArchiveReader::open(&store, snapshot, Limits::default()).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let contained = dir.path().join("contained");
+    let report = reader.extract(&contained).unwrap();
+    assert_eq!(report.entries, 121);
+    assert_eq!(report.files, 1);
+    let mut leaf_path = contained.join("content");
+    for part in &components {
+        leaf_path.push(std::str::from_utf8(part).unwrap());
+    }
+    assert_eq!(std::fs::read(&leaf_path).unwrap(), b"deep-payload-ok");
+
+    let tree = dir.path().join("tree");
+    let tree_report = reader.extract_tree(&tree).unwrap();
+    assert_eq!(tree_report.entries, 121);
+    assert_eq!(tree_report.files, 1);
+    let mut tree_leaf = tree;
+    for part in &components {
+        tree_leaf.push(std::str::from_utf8(part).unwrap());
+    }
+    assert_eq!(std::fs::read(&tree_leaf).unwrap(), b"deep-payload-ok");
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn extract_tree_case_collision_leaves_no_stage_residue() {
+    let mut store = MemoryStore::sealed();
+    let mut builder = ArchiveBuilder::new(&mut store);
+    builder.add_file(&path("Alpha"), b"upper").unwrap();
+    builder.add_file(&path("alpha"), b"lower").unwrap();
+    let snapshot = builder.finish().unwrap();
+    let reader = ArchiveReader::open(&store, snapshot, Limits::default()).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    match reader.extract_tree(&out) {
+        Ok(report) => {
+            // Case-sensitive filesystem: both files must exist intact.
+            assert_eq!(report.files, 2);
+            assert_eq!(std::fs::read(out.join("Alpha")).unwrap(), b"upper");
+            assert_eq!(std::fs::read(out.join("alpha")).unwrap(), b"lower");
+        }
+        Err(sac::v1::Error::Unsupported(_)) => {
+            // Case-insensitive filesystem: destination must not exist and no
+            // temporary `.sac-extract-*` stage directories may remain.
+            assert!(!out.exists());
+            let leftover: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert!(leftover.is_empty(), "leftover stage dirs: {leftover:?}");
+            // Contained extraction must still succeed on the same archive.
+            let contained = dir.path().join("contained");
+            let report = reader.extract(&contained).unwrap();
+            assert_eq!(report.files, 2);
+            assert!(report.mapped_entries >= 1);
+        }
+        Err(other) => panic!("unexpected extract_tree error: {other:?}"),
+    }
+}

@@ -179,3 +179,114 @@ fn a_declaration_alone_does_not_validate_its_binding_or_override_limits() {
         Err(Error::Limit(_))
     ));
 }
+
+#[cfg(feature = "native")]
+#[test]
+fn all_builtin_profile_validators_reject_malformed_roots() {
+    use sac::indexed_table::IndexedTableValidator;
+    use sac::recovery::embedded::RecoveryValidator;
+    use sac::resources::live_map::LiveMapValidator;
+    use sac::v1::metadata::MetadataValidator;
+    use sac::v1::native::{MemtableV1Validator, MemtableValidator};
+
+    let mut store = MemoryStore::sealed();
+    let dir = store.put(3, 1, &[0x80], &[]).unwrap();
+    let limits = Limits::default();
+
+    let validators: [&dyn ProfileValidator<MemoryStore>; 6] = [
+        &MetadataValidator,
+        &IndexedTableValidator,
+        &LiveMapValidator,
+        &RecoveryValidator,
+        &MemtableValidator,
+        &MemtableV1Validator,
+    ];
+
+    for validator in validators {
+        let bad = profile(
+            &mut store,
+            validator.id(),
+            validator.version(),
+            b"corrupt",
+            dir,
+        );
+        let features = if validator.id() == sac::resources::live_map::PROFILE {
+            vec![Feature {
+                scope: None,
+                id: sac::resources::live_map::CAPABILITY.into(),
+                version: 1,
+                required: true,
+            }]
+        } else {
+            vec![]
+        };
+        let snapshot = resources::snapshot(&mut store, dir, vec![bad], features).unwrap();
+        let declarations = SnapshotProfiles::discover(&store, snapshot, &limits).unwrap();
+        let reports = declarations
+            .validate(&store, &[validator], &limits)
+            .unwrap();
+        assert_eq!(reports.len(), 1);
+        assert!(
+            matches!(reports[0].validation, ProfileValidation::Invalid(_)),
+            "validator {} must reject malformed root, got {:?}",
+            validator.id(),
+            reports[0].validation
+        );
+    }
+}
+
+#[test]
+fn live_map_validator_enforces_caller_limits() {
+    use sac::resources::live_map::{LiveMap, LiveMapValidator};
+
+    let mut store = MemoryStore::sealed();
+    let mut map = LiveMap::new(&mut store).unwrap();
+    for i in 0..8u32 {
+        map.set(
+            &mut store,
+            format!("base-{i:02}").as_bytes(),
+            b"payload-bytes",
+        )
+        .unwrap();
+    }
+    map.checkpoint(&mut store).unwrap();
+    for i in 0..8u32 {
+        map.set(
+            &mut store,
+            format!("delta-{i:02}").as_bytes(),
+            b"delta-payload",
+        )
+        .unwrap();
+    }
+    let snap = map.snapshot(&mut store).unwrap();
+    let default_limits = Limits::default();
+    let declarations = SnapshotProfiles::discover(&store, snap, &default_limits).unwrap();
+    let ok_reports = declarations
+        .validate(&store, &[&LiveMapValidator], &default_limits)
+        .unwrap();
+    assert_eq!(ok_reports[0].validation, ProfileValidation::Valid);
+
+    // Tight entry, logical-byte, and frame limits must all reject with Error::Limit.
+    for tight in [
+        Limits {
+            max_entries: 5,
+            ..default_limits.clone()
+        },
+        Limits {
+            max_logical_bytes: 32,
+            ..default_limits.clone()
+        },
+        Limits {
+            max_frames: 2,
+            ..default_limits.clone()
+        },
+    ] {
+        assert!(
+            matches!(
+                declarations.validate(&store, &[&LiveMapValidator], &tight),
+                Err(Error::Limit(_))
+            ),
+            "LiveMapValidator must enforce tight limits"
+        );
+    }
+}

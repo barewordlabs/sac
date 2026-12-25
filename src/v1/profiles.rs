@@ -17,6 +17,8 @@ pub struct SnapshotProfiles {
 }
 
 impl SnapshotProfiles {
+    /// Read the profiles and features that a snapshot declares, but not their
+    /// content.
     pub fn discover<S: ObjectStore + ?Sized>(
         store: &S,
         snapshot: ObjectRef,
@@ -82,9 +84,11 @@ impl SnapshotProfiles {
         })
     }
 
+    /// The snapshot that was read.
     pub fn snapshot(&self) -> ObjectRef {
         self.snapshot
     }
+    /// The snapshot's resource directory.
     pub fn directory(&self) -> ObjectRef {
         self.directory
     }
@@ -92,12 +96,15 @@ impl SnapshotProfiles {
     pub fn children(&self) -> &[ObjectRef] {
         &self.object.children
     }
+    /// The declared profiles, ordered by identifier.
     pub fn profiles(&self) -> &[Profile] {
         &self.profiles
     }
+    /// The declared features.
     pub fn features(&self) -> &[Feature] {
         &self.features
     }
+    /// The declaration of one profile.
     pub fn profile(&self, id: &str) -> Option<&Profile> {
         self.profiles
             .binary_search_by(|p| p.id.as_str().cmp(id))
@@ -190,7 +197,25 @@ impl SnapshotProfiles {
         validators: &[&dyn ProfileValidator<S>],
         limits: &Limits,
     ) -> Result<Vec<ProfileReport<'_>>> {
-        self.require_core_support()?;
+        for feature in self
+            .features
+            .iter()
+            .filter(|f| f.scope.is_none() && f.required)
+        {
+            let claimed = self.profiles.iter().any(|profile| {
+                validators.iter().any(|v| {
+                    v.id() == profile.id
+                        && v.version() == profile.version
+                        && v.supports_core_feature(feature)
+                })
+            });
+            if !claimed {
+                return Err(Error::Unsupported(format!(
+                    "required core capability {}",
+                    feature.id
+                )));
+            }
+        }
         let mut budget = Budget::new(limits.clone());
         budget.memory(self.profiles.len() * size_of::<ProfileReport<'_>>())?;
         let mut reports = Vec::with_capacity(self.profiles.len());
@@ -236,9 +261,11 @@ pub struct ProfileRoot {
     payload_offset: usize,
 }
 impl ProfileRoot {
+    /// The body of the profile's root object.
     pub fn payload(&self) -> &[u8] {
         &self.object.bytes[self.payload_offset..]
     }
+    /// The children of the profile's root object.
     pub fn children(&self) -> &[ObjectRef] {
         &self.object.children
     }
@@ -246,10 +273,17 @@ impl ProfileRoot {
 
 /// Caller-selected semantic validation for one exact application profile version.
 pub trait ProfileValidator<S: ObjectStore + ?Sized> {
+    /// Identifier of the profile that this validates.
     fn id(&self) -> &str;
+    /// Version of the profile that this validates.
     fn version(&self) -> u32;
     /// Called for required capabilities scoped to this profile.
     fn supports_feature(&self, _feature: &Feature) -> bool {
+        false
+    }
+    /// Called for required core-scoped (`scope: None`) capabilities that this
+    /// validator owns (for example `sac.live-map`). Defaults to `false`.
+    fn supports_core_feature(&self, _feature: &Feature) -> bool {
         false
     }
     /// Check the application payload and its required dependencies within the supplied limits.
@@ -262,16 +296,24 @@ pub trait ProfileValidator<S: ObjectStore + ?Sized> {
     ) -> Result<()>;
 }
 
+/// What is known about the content of a profile.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ProfileValidation {
+    /// Nobody has looked.
     Unchecked,
+    /// The validator accepts it.
     Valid,
+    /// No validator handles this version or a feature that it needs.
     Unsupported(String),
+    /// The content violates the profile, for this reason.
     Invalid(String),
 }
 
+/// The result for one declared profile.
 #[derive(Debug)]
 pub struct ProfileReport<'a> {
+    /// The declaration.
     pub profile: &'a Profile,
+    /// What its validator found.
     pub validation: ProfileValidation,
 }

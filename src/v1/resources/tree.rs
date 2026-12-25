@@ -9,14 +9,20 @@ mod bulk;
 /// repeated merge passes; peak includes simultaneously retained input/output runs.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct PackingStatistics {
+    /// Largest size of the temporary files.
     pub temporary_peak_bytes: u64,
+    /// Bytes read from temporary files.
     pub temporary_read_bytes: u64,
+    /// Bytes written to temporary files.
     pub temporary_write_bytes: u64,
 }
 
+/// A part of a sparse file.
 #[derive(Clone, Debug)]
 pub enum SparseSegment {
+    /// Bytes.
     Data(Vec<u8>),
+    /// A run of zeros that takes no space.
     Hole(u64),
 }
 
@@ -25,8 +31,15 @@ pub enum SparseSegment {
 /// `ArchiveBuilder::set_extent_file`. Inline bytes are copied into the new page.
 #[derive(Clone, Copy, Debug)]
 pub enum FileContents<'a> {
+    /// The complete content, stored in the directory.
     Inline(&'a [u8]),
-    Extents { length: u64, root: ObjectRef },
+    /// Stored in parts of their own.
+    Extents {
+        /// Length of the file.
+        length: u64,
+        /// The tree that lists the parts.
+        root: ObjectRef,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -497,6 +510,7 @@ fn put_tree_value<S: ObjectStore + ?Sized>(
     }
 }
 
+/// Builds or changes a resource tree in a store.
 pub struct ArchiveBuilder<'a, S: ObjectStore + ?Sized> {
     store: &'a mut S,
     root: Option<ObjectRef>,
@@ -510,6 +524,7 @@ pub struct ArchiveBuilder<'a, S: ObjectStore + ?Sized> {
     bulk: Option<bulk::Bulk>,
 }
 impl<'a, S: ObjectStore + ?Sized> ArchiveBuilder<'a, S> {
+    /// Build a new tree within the default limits.
     pub fn new(store: &'a mut S) -> Self {
         Self {
             store,
@@ -524,6 +539,7 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveBuilder<'a, S> {
             bulk: None,
         }
     }
+    /// Build a new tree within the given limits.
     pub fn with_limits(store: &'a mut S, limits: Limits) -> Self {
         let mut b = Self::new(store);
         b.limits = limits;
@@ -539,6 +555,7 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveBuilder<'a, S> {
         builder.bulk = Some(staged);
         Ok(builder)
     }
+    /// Bytes of a file in one object. Smaller parts make small reads cheaper.
     pub fn set_chunk_size(&mut self, size: usize) -> Result<()> {
         if size == 0
             || size > 8 * 1024 * 1024 - 8
@@ -577,6 +594,8 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveBuilder<'a, S> {
     fn inline_limit(&self) -> usize {
         INLINE_LIMIT.min(self.page_limit / 2)
     }
+    /// The directory that was built so far. A bulk builder has none before the
+    /// end.
     pub fn directory_root(&self) -> Option<ObjectRef> {
         self.root
     }
@@ -595,9 +614,12 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveBuilder<'a, S> {
             bulk: None,
         }
     }
+    /// Add a file. Its directories are created as needed, and an existing entry
+    /// is an error.
     pub fn add_file(&mut self, path: &[Vec<u8>], bytes: &[u8]) -> Result<()> {
         self.add_file_with_metadata(path, bytes, empty_metadata())
     }
+    /// Add a file with recorded attributes.
     pub fn add_file_with_metadata(
         &mut self,
         path: &[Vec<u8>],
@@ -606,9 +628,11 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveBuilder<'a, S> {
     ) -> Result<()> {
         self.add_reader_with_metadata(path, std::io::Cursor::new(bytes), metadata)
     }
+    /// Add a file from a stream, without holding it in memory.
     pub fn add_reader<R: Read>(&mut self, path: &[Vec<u8>], reader: R) -> Result<()> {
         self.add_reader_with_metadata(path, reader, empty_metadata())
     }
+    /// Add a file from a stream, with recorded attributes.
     pub fn add_reader_with_metadata<R: Read>(
         &mut self,
         path: &[Vec<u8>],
@@ -748,6 +772,7 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveBuilder<'a, S> {
         }
         self.insert(path, metadata, EntryData::File { length, data }, false)
     }
+    /// Add a file from data and holes.
     pub fn add_sparse(&mut self, path: &[Vec<u8>], segments: Vec<SparseSegment>) -> Result<()> {
         validate_path(path, &self.limits)?;
         let mut accumulator = ExtentAccumulator::new();
@@ -785,13 +810,16 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveBuilder<'a, S> {
             false,
         )
     }
+    /// Add an empty directory. Directories of files need no call.
     pub fn add_directory(&mut self, path: &[Vec<u8>]) -> Result<()> {
         self.add_directory_with_metadata(path, empty_metadata())
     }
+    /// Add an empty directory with recorded attributes.
     pub fn add_directory_with_metadata(&mut self, path: &[Vec<u8>], metadata: Value) -> Result<()> {
         let root = store_leaf(self.store, &[])?.1;
         self.insert(path, metadata, EntryData::Directory(root), false)
     }
+    /// Add a symbolic link. Its target is recorded as it is and not followed.
     pub fn add_symlink(&mut self, path: &[Vec<u8>], target: &[u8]) -> Result<()> {
         if target.len() > 4096 {
             return Err(Error::Limit("symlink target"));
@@ -803,6 +831,7 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveBuilder<'a, S> {
             false,
         )
     }
+    /// Add a file or replace the entry at its path.
     pub fn set_file(&mut self, path: &[Vec<u8>], bytes: &[u8], metadata: Value) -> Result<()> {
         if declared_digests(&metadata).next().is_some() {
             check_declared_digest(&metadata, blake3::hash(bytes).as_bytes())?;
@@ -854,6 +883,7 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveBuilder<'a, S> {
             true,
         )
     }
+    /// Remove a file. A path without a file is an error.
     pub fn remove_file(&mut self, path: &[Vec<u8>]) -> Result<()> {
         self.remove(path, false)
     }
@@ -992,6 +1022,7 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveBuilder<'a, S> {
         self.logical = next_logical;
         Ok(())
     }
+    /// Store a snapshot of the tree and return it. The caller publishes it.
     pub fn finish(self) -> Result<ObjectRef> {
         self.finish_with_statistics().map(|(root, _)| root)
     }
@@ -1594,6 +1625,7 @@ impl Default for ExtentAccumulator {
     }
 }
 impl ExtentAccumulator {
+    /// Start with an empty file.
     pub fn new() -> Self {
         Self {
             rows: Vec::new(),
@@ -1601,6 +1633,7 @@ impl ExtentAccumulator {
             levels: Vec::new(),
         }
     }
+    /// Append bytes as one stored part.
     pub fn push_data<S: ObjectStore + ?Sized>(
         &mut self,
         store: &mut S,
@@ -1659,6 +1692,7 @@ impl ExtentAccumulator {
         }
         Ok(())
     }
+    /// Append `length` bytes that are stored already, or a hole.
     pub fn push<S: ObjectStore + ?Sized>(
         &mut self,
         store: &mut S,
@@ -1746,6 +1780,7 @@ impl ExtentAccumulator {
         self.levels[level].nodes.push(node);
         Ok(())
     }
+    /// End the file and return its extent tree, or `None` for an empty file.
     pub fn finish<S: ObjectStore + ?Sized>(mut self, store: &mut S) -> Result<Option<ObjectRef>> {
         self.flush_leaf(store)?;
         // Finish the lowest frontier first. A singleton is promoted unchanged;

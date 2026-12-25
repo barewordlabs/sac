@@ -1,24 +1,30 @@
 //! Optional `sac.recovery.v1` profile and independent physical discovery.
 //! Recovery restores a sealed checkpoint without its subsequently added parity.
 use super::*;
-use crate::v1::ObjectHash;
 #[cfg(feature = "native")]
+use crate::v1::CanonicalObject;
 use crate::v1::{
-    CanonicalObject, ObjectRef, ObjectStore,
+    ObjectHash, ObjectRef, ObjectStore,
     cbor::{self, Value},
-    resources,
+    profiles::{ProfileRoot, ProfileValidator, SnapshotProfiles},
+    resources::{self, Budget, Limits},
 };
 use std::cell::RefCell;
 
+/// Identifier of the profile that an archive with parity declares.
 pub const PROFILE_ID: &str = "sac.recovery.v1";
 const SEGMENT_MAGIC: &[u8; 8] = b"SAC1RSEG";
 const SEGMENT_HEADER: usize = 320;
 const SEGMENT_BYTES: usize = 1024 * 1024;
 
+/// What the parity inside an archive protects.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EmbeddedInfo {
+    /// Block size, parity and digests.
     pub recovery: RecoveryInfo,
+    /// The snapshot that the parity protects.
     pub protected_snapshot: ObjectHash,
+    /// Parts in which the parity is stored.
     pub segments: u64,
 }
 #[derive(Clone, PartialEq, Eq)]
@@ -120,7 +126,17 @@ fn discover<R: Read + Seek>(
         time_check(start, limits)?;
         let n = (size - position).min(buffer.len() as u64) as usize;
         read_at(source, position, &mut buffer[..n])?;
-        for i in 0..n.saturating_sub(7) {
+        let scan_end = n.saturating_sub(7);
+        let mut cursor = 0usize;
+        while cursor < scan_end {
+            let Some(rel) = buffer[cursor..scan_end]
+                .iter()
+                .position(|&b| b == SEGMENT_MAGIC[0])
+            else {
+                break;
+            };
+            let i = cursor + rel;
+            cursor = i + 1;
             if &buffer[i..i + 8] != SEGMENT_MAGIC {
                 continue;
             }
@@ -133,7 +149,9 @@ fn discover<R: Read + Seek>(
                 time_check(start, limits)?;
             }
             let mut header = [0; SEGMENT_HEADER];
-            if read_at(source, at, &mut header)? != SEGMENT_HEADER {
+            if i + SEGMENT_HEADER <= n {
+                header.copy_from_slice(&buffer[i..i + SEGMENT_HEADER]);
+            } else if read_at(source, at, &mut header)? != SEGMENT_HEADER {
                 continue;
             }
             if let Some((candidate, segment)) = decode_segment(&header, at, size, limits) {
@@ -298,10 +316,14 @@ pub fn repair<R: Read + Seek, W: Write>(
     super::repair(&mut image, &mut records, output, &remaining)
 }
 
+/// Bounds on adding parity to an archive.
 #[cfg(feature = "native")]
 pub struct EmbeddedLimits {
+    /// Bounds on the parity.
     pub recovery: RecoveryLimits,
+    /// Bounds on checking the archive.
     pub resources: resources::Limits,
+    /// Temporary disk space.
     pub max_temp_bytes: u64,
 }
 #[cfg(feature = "native")]
@@ -319,7 +341,7 @@ impl Default for EmbeddedLimits {
 mod writer {
     use super::*;
     use crate::v1::{ChunkAddress, NativeReader, SealedWriter};
-    use std::{collections::BTreeMap, fs::File, path::Path, sync::Arc};
+    use std::{collections::BTreeMap, path::Path, sync::Arc};
 
     struct Overlay<'a> {
         source: &'a NativeReader,
@@ -614,14 +636,22 @@ mod writer {
             trailer,
             snapshot: snapshot.hash,
         };
-        let mut output = tempfile::NamedTempFile::new_in(parent)?;
+        let staged_dir = tempfile::Builder::new()
+            .prefix(".sac1-embed-")
+            .tempdir_in(parent)?;
+        let staged_path = staged_dir.path().join("output.sac");
+        let mut output = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&staged_path)?;
         let available = limits
             .max_temp_bytes
             .saturating_sub(len)
             .saturating_sub(info.record_bytes)
             .saturating_sub(resource_limits.max_temp_bytes);
         let mut out = Bounded {
-            inner: output.as_file_mut(),
+            inner: &mut output,
             used: 0,
             limit: limits.recovery.max_output_bytes.min(available),
             start,
@@ -707,17 +737,15 @@ mod writer {
         });
         let snapshot = resources::snapshot(&mut writer, directory, profiles, features)?;
         writer.finish(snapshot)?;
-        output.as_file().sync_all()?;
-        NativeReader::open(output.path())?.validate_with_limits(&resource_limits)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(output.path(), std::fs::Permissions::from_mode(0o600))?;
-        }
-        output
-            .persist_noclobber(destination)
-            .map_err(|e| Error::Io(e.error))?;
-        File::open(parent)?.sync_all()?;
+        drop(output);
+        let check_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(cfg!(windows))
+            .open(&staged_path)?;
+        crate::v1::durable(&check_file)?;
+        drop(check_file);
+        NativeReader::open(&staged_path)?.validate_with_limits(&resource_limits)?;
+        crate::v1::publish_link(&staged_path, destination)?;
         Ok(EmbeddedInfo {
             recovery: info,
             protected_snapshot: identity.snapshot,
@@ -727,3 +755,351 @@ mod writer {
 }
 #[cfg(feature = "native")]
 pub use writer::embed_file;
+
+/// Semantic validator for the `sac.recovery.v1` embedded recovery profile.
+pub struct RecoveryValidator;
+
+impl<S: ObjectStore + ?Sized> ProfileValidator<S> for RecoveryValidator {
+    fn id(&self) -> &str {
+        PROFILE_ID
+    }
+    fn version(&self) -> u32 {
+        1
+    }
+    fn validate(
+        &self,
+        store: &S,
+        _snapshot: &SnapshotProfiles,
+        root: &ProfileRoot,
+        limits: &Limits,
+    ) -> Result<()> {
+        use crate::v1::wire::{le32, le64};
+        let body = cbor::decode(root.payload())?;
+        let fields = resources::values(&body)?;
+        if fields.len() != 6
+            || fields[0] != Value::Uint(0)
+            || fields[1] != Value::Uint(1)
+            || root.children().len() != 2
+        {
+            return Err(corrupt("recovery profile root shape"));
+        }
+        let Value::Uint(source_bytes) = fields[2] else {
+            return Err(corrupt("recovery source length"));
+        };
+        let Value::Bytes(source_digest) = &fields[3] else {
+            return Err(corrupt("recovery source digest"));
+        };
+        let source_digest: [u8; 32] = source_digest
+            .as_slice()
+            .try_into()
+            .map_err(|_| corrupt("recovery source digest length"))?;
+        let Value::Uint(record_bytes) = fields[4] else {
+            return Err(corrupt("recovery record length"));
+        };
+        let Value::Bytes(trailer) = &fields[5] else {
+            return Err(corrupt("recovery trailer"));
+        };
+        let trailer: [u8; 160] = trailer
+            .as_slice()
+            .try_into()
+            .map_err(|_| corrupt("recovery trailer length"))?;
+        if source_bytes < 288 || record_bytes < (HEADER * 2) as u64 {
+            return Err(corrupt("recovery profile bounds"));
+        }
+        let mut budget = Budget::new(limits.clone());
+        let commit_ref = root.children()[0];
+        let tree_ref = root.children()[1];
+        budget.edge()?;
+        let commit = budget.get(store, commit_ref)?;
+        if commit.kind != 1 || commit.version != 1 {
+            return Err(corrupt("recovery protected commit kind"));
+        }
+        let commit_body = cbor::decode(&commit.bytes)?;
+        let commit_fields = resources::values(&commit_body)?;
+        if commit_fields.len() != 3 {
+            return Err(corrupt("recovery protected commit shape"));
+        }
+        let protected_snapshot = resources::child(&commit, &commit_fields[0])?;
+        let expected_identity = Identity {
+            source_digest,
+            source_bytes,
+            record_bytes,
+            trailer,
+            snapshot: protected_snapshot.hash,
+        };
+        let mut expected_offset = 0u64;
+        let mut header_bytes = [0u8; HEADER];
+        let mut header_filled = 0usize;
+        let mut footer_bytes = [0u8; HEADER];
+        let mut footer_filled = 0usize;
+
+        #[allow(clippy::too_many_arguments)]
+        fn walk<S: ObjectStore + ?Sized>(
+            store: &S,
+            reference: ObjectRef,
+            depth: usize,
+            budget: &mut Budget,
+            expected_identity: &Identity,
+            expected_offset: &mut u64,
+            header_bytes: &mut [u8; HEADER],
+            header_filled: &mut usize,
+            footer_bytes: &mut [u8; HEADER],
+            footer_filled: &mut usize,
+        ) -> Result<()> {
+            budget.depth(depth)?;
+            budget.edge()?;
+            let object = budget.get(store, reference)?;
+            if object.kind != 8 || object.version != 1 {
+                return Err(corrupt("recovery segment node kind"));
+            }
+            let decoded = cbor::decode(&object.bytes)?;
+            let fields = resources::values(&decoded)?;
+            if fields.len() != 4
+                || fields[0] != Value::text(PROFILE_ID)
+                || fields[2] != Value::Uint(1)
+            {
+                return Err(corrupt("recovery segment node header"));
+            }
+            let Value::Text(kind) = &fields[1] else {
+                return Err(corrupt("recovery segment node type"));
+            };
+            match kind.as_str() {
+                "segments" => {
+                    if fields[3] != Value::Bytes(cbor::encode(&Value::Array(vec![]))) {
+                        return Err(corrupt("recovery segments payload"));
+                    }
+                    for &child in &object.children {
+                        budget.check_reference(reference, child)?;
+                        walk(
+                            store,
+                            child,
+                            depth + 1,
+                            budget,
+                            expected_identity,
+                            expected_offset,
+                            header_bytes,
+                            header_filled,
+                            footer_bytes,
+                            footer_filled,
+                        )?;
+                    }
+                    Ok(())
+                }
+                "segment" => {
+                    if !object.children.is_empty() {
+                        return Err(corrupt("recovery segment leaf children"));
+                    }
+                    let Value::Bytes(payload) = &fields[3] else {
+                        return Err(corrupt("recovery segment leaf payload"));
+                    };
+                    if payload.len() <= 2 * SEGMENT_HEADER
+                        || payload.len() - 2 * SEGMENT_HEADER > SEGMENT_BYTES
+                    {
+                        return Err(corrupt("recovery segment payload length"));
+                    }
+                    let data_len = payload.len() - 2 * SEGMENT_HEADER;
+                    let lead: &[u8; SEGMENT_HEADER] = payload[..SEGMENT_HEADER].try_into().unwrap();
+                    let trail: &[u8; SEGMENT_HEADER] =
+                        payload[SEGMENT_HEADER + data_len..].try_into().unwrap();
+                    if le64(lead, 84) != le64(trail, 84) {
+                        return Err(corrupt("recovery segment physical offset mismatch"));
+                    }
+                    for (hdr, is_trail) in [(lead, false), (trail, true)] {
+                        if &hdr[..8] != SEGMENT_MAGIC
+                            || le32(hdr, 8) != 1
+                            || le32(hdr, 12) != SEGMENT_HEADER as u32
+                            || hdr[92..96] != [0; 4]
+                            || domain_hash(b"SAC1/recovery-segment\0", &hdr[..288]).0 != hdr[288..]
+                        {
+                            return Err(corrupt("recovery segment beacon checksum"));
+                        }
+                        let offset = le64(hdr, 64);
+                        let length = u64::from(le32(hdr, 72));
+                        let position = le64(hdr, 76);
+                        let physical = le64(hdr, 84);
+                        let ok_pos = if is_trail {
+                            physical.checked_add(length) == Some(position)
+                        } else {
+                            position.checked_add(SEGMENT_HEADER as u64) == Some(physical)
+                        };
+                        if !ok_pos
+                            || offset != *expected_offset
+                            || length != data_len as u64
+                            || hdr[16..48] != expected_identity.source_digest
+                            || le64(hdr, 48) != expected_identity.source_bytes
+                            || le64(hdr, 56) != expected_identity.record_bytes
+                            || hdr[96..256] != expected_identity.trailer
+                            || hdr[256..288] != expected_identity.snapshot.0
+                        {
+                            return Err(corrupt("recovery segment identity binding"));
+                        }
+                    }
+                    let data = &payload[SEGMENT_HEADER..SEGMENT_HEADER + data_len];
+                    let seg_start = *expected_offset;
+                    let seg_end = seg_start
+                        .checked_add(data_len as u64)
+                        .ok_or_else(|| corrupt("recovery segment offset overflow"))?;
+                    // Capture record header (first HEADER bytes) and footer (last HEADER bytes).
+                    if seg_start < HEADER as u64 {
+                        let start = seg_start as usize;
+                        let take = (HEADER - start).min(data.len());
+                        header_bytes[start..start + take].copy_from_slice(&data[..take]);
+                        *header_filled += take;
+                    }
+                    let footer_start = expected_identity.record_bytes - HEADER as u64;
+                    if seg_end > footer_start {
+                        let copy_from = footer_start.saturating_sub(seg_start) as usize;
+                        let dst_start = seg_start.saturating_sub(footer_start) as usize;
+                        let take = (data.len() - copy_from).min(HEADER - dst_start);
+                        footer_bytes[dst_start..dst_start + take]
+                            .copy_from_slice(&data[copy_from..copy_from + take]);
+                        *footer_filled += take;
+                    }
+                    *expected_offset = seg_end;
+                    budget.entry(data_len as u64)?;
+                    Ok(())
+                }
+                _ => Err(corrupt("unknown recovery segment node type")),
+            }
+        }
+
+        walk(
+            store,
+            tree_ref,
+            0,
+            &mut budget,
+            &expected_identity,
+            &mut expected_offset,
+            &mut header_bytes,
+            &mut header_filled,
+            &mut footer_bytes,
+            &mut footer_filled,
+        )?;
+        if expected_offset != record_bytes || header_filled != HEADER || footer_filled != HEADER {
+            return Err(corrupt("incomplete recovery segment coverage"));
+        }
+        let hdr = RecoveryInfo::decode(&header_bytes)?;
+        let ftr = RecoveryInfo::decode(&footer_bytes)?;
+        if hdr != ftr
+            || hdr.source_bytes != source_bytes
+            || hdr.source_digest != source_digest
+            || hdr.record_bytes != record_bytes
+        {
+            return Err(corrupt("recovery record header/footer mismatch"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "native"))]
+mod validator_tests {
+    use super::*;
+    use crate::v1::profiles::{ProfileValidation, SnapshotProfiles};
+    use crate::v1::resources::{ArchiveBuilder, Limits, Profile, path_from_str};
+    use crate::v1::wire::le64;
+    use crate::v1::{MemoryStore, NativeReader, ObjectStore};
+
+    #[test]
+    fn validator_rejects_divergent_leading_and_trailing_segment_physical_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.sac");
+        let dst = dir.path().join("emb.sac");
+        let mut base = MemoryStore::sealed();
+        let mut b = ArchiveBuilder::new(&mut base);
+        b.add_file(&path_from_str("hello.txt").unwrap(), b"hello recovery")
+            .unwrap();
+        let root_dir = b.finish_directory().unwrap();
+        let snap = crate::v1::resources::snapshot(&mut base, root_dir, vec![], vec![]).unwrap();
+        base.publish(snap).unwrap();
+        std::fs::write(&src, base.as_bytes()).unwrap();
+
+        let opts = RecoveryOptions::with_percent(10).unwrap();
+        embed_file(&src, &dst, opts, &EmbeddedLimits::default(), false).unwrap();
+
+        // Load into MemoryStore, clone the embedded profile with a mutated
+        // trailing beacon physical offset (valid CRC/beacon hash, mismatched physical).
+        let reader = NativeReader::open(&dst).unwrap();
+        let emb_snap = reader.reader().snapshot().unwrap();
+        let decls = SnapshotProfiles::discover(&reader, emb_snap, &Limits::default()).unwrap();
+        let rec_profile = decls.profile(PROFILE_ID).unwrap();
+        let rec_root = reader.get(rec_profile.root).unwrap();
+        let protected_commit = rec_root.children[0];
+        let seg_tree = reader.get(rec_root.children[1]).unwrap();
+        let seg_leaf = reader.get(seg_tree.children[0]).unwrap();
+        let decoded = cbor::decode(&seg_leaf.bytes).unwrap();
+        let fields = resources::values(&decoded).unwrap();
+        let Value::Bytes(mut payload) = fields[3].clone() else {
+            panic!("expected segment payload");
+        };
+        let data_len = payload.len() - 2 * SEGMENT_HEADER;
+        let trail_start = SEGMENT_HEADER + data_len;
+        let trail = &mut payload[trail_start..];
+        let old_phys = le64(trail, 84);
+        let new_phys = old_phys + 4096;
+        let new_pos = new_phys + data_len as u64;
+        trail[76..84].copy_from_slice(&new_pos.to_le_bytes());
+        trail[84..92].copy_from_slice(&new_phys.to_le_bytes());
+        let check = domain_hash(b"SAC1/recovery-segment\0", &trail[..288]).0;
+        trail[288..].copy_from_slice(&check);
+
+        // Rebuild a self-consistent sealed archive carrying the mutated segment.
+        let mut rebuilt = MemoryStore::sealed();
+        let mut copier = crate::v1::ClosureCopy::new().unwrap();
+        let copied_dir = copier
+            .copy_root(&reader, &mut rebuilt, decls.directory())
+            .unwrap();
+        let copied_commit = copier
+            .copy_root(&reader, &mut rebuilt, protected_commit)
+            .unwrap();
+        let mut new_children = Vec::new();
+        let bad_leaf = rebuilt
+            .put(
+                8,
+                1,
+                &cbor::encode(&Value::Array(vec![
+                    Value::text(PROFILE_ID),
+                    Value::text("segment"),
+                    Value::Uint(1),
+                    Value::Bytes(payload),
+                ])),
+                &[],
+            )
+            .unwrap();
+        new_children.push(bad_leaf);
+        for &c in &seg_tree.children[1..] {
+            new_children.push(copier.copy_root(&reader, &mut rebuilt, c).unwrap());
+        }
+        let bad_tree = rebuilt.put(8, 1, &seg_tree.bytes, &new_children).unwrap();
+        let bad_root = rebuilt
+            .put(8, 1, &rec_root.bytes, &[copied_commit, bad_tree])
+            .unwrap();
+        let bad_snap = crate::v1::resources::snapshot(
+            &mut rebuilt,
+            copied_dir,
+            vec![Profile {
+                id: PROFILE_ID.into(),
+                version: 1,
+                root: bad_root,
+            }],
+            vec![],
+        )
+        .unwrap();
+        rebuilt.publish(bad_snap).unwrap();
+
+        let bad_decls = SnapshotProfiles::discover(&rebuilt, bad_snap, &Limits::default()).unwrap();
+        let validators: [&dyn crate::v1::profiles::ProfileValidator<MemoryStore>; 1] =
+            [&RecoveryValidator];
+        let reports = bad_decls
+            .validate(&rebuilt, &validators, &Limits::default())
+            .unwrap();
+        assert_eq!(reports.len(), 1);
+        assert!(
+            matches!(
+                &reports[0].validation,
+                ProfileValidation::Invalid(msg) if msg.contains("physical offset mismatch")
+            ),
+            "expected physical offset mismatch rejection, got {:?}",
+            reports[0].validation
+        );
+    }
+}

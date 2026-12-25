@@ -14,6 +14,7 @@ pub mod profiles;
 pub mod recovery;
 pub mod resources;
 mod schema;
+mod validation;
 pub mod wire;
 #[cfg(feature = "native")]
 pub use native::*;
@@ -25,35 +26,55 @@ pub use wire::{
     LocatorPolicy, Preamble, Slot, Trailer, decode_frame, encode_frame, validate_address,
 };
 
+/// Size of a publication slot in a live file.
 pub const PAGE_SIZE: usize = 4096;
+/// Bytes before the first object of a live file: a preamble page and two slots.
 pub const BOOTSTRAP_SIZE: usize = PAGE_SIZE * 3;
+/// Largest stored or decoded object: 8 MiB.
 pub const MAX_CHUNK_SIZE: usize = 8 * 1024 * 1024;
+/// Largest number of children of one object.
 pub const MAX_CHILDREN: usize = 1024;
+/// Compression level for archives that are written once and read often.
 pub const BULK_COMPRESSION_LEVEL: i32 = 16;
 
+/// Why an operation on SAC data failed.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// The operating system reported an error. A resource that does not exist
+    /// is a [`NoSuchResource`](resources::NoSuchResource) with
+    /// `ErrorKind::NotFound`.
     #[error("I/O: {0}")]
     Io(#[from] std::io::Error),
+    /// The data is damaged or violates the format, or the caller's input does.
     #[error("corrupt SAC1: {0}")]
     Corrupt(String),
+    /// The data is valid, but this version or build cannot handle it.
     #[error("unsupported SAC1: {0}")]
     Unsupported(String),
+    /// The named limit was reached. The caller chooses most limits.
     #[error("SAC1 limit exceeded: {0}")]
     Limit(&'static str),
+    /// A referenced object or publication does not exist.
     #[error("object not found")]
     Missing,
+    /// An earlier write failed in a way that leaves this handle unusable. Open
+    /// the store again.
     #[error("writer requires recovery")]
     Poisoned,
-    #[error("damaged publication requires recovery")]
+    /// A publication is damaged, or a change in place was interrupted. The next
+    /// writer completes an interrupted change.
+    #[error("a damaged publication or an interrupted change requires recovery")]
     RecoveryRequired,
+    /// Another writer or maintenance holds the store.
     #[error("publication admission is busy")]
     Busy,
 }
+/// The result of an operation on SAC data.
 pub type Result<T> = std::result::Result<T, Error>;
 pub(crate) fn corrupt(message: &str) -> Error {
     Error::Corrupt(message.into())
 }
+/// BLAKE3 hash of `bytes`, separated from other uses by `domain`.
 pub fn domain_hash(domain: &[u8], bytes: &[u8]) -> ObjectHash {
     if domain.len() < OBJECT_HASH_BATCH_BYTES {
         return hash_domain_parts(domain, bytes);
@@ -79,10 +100,12 @@ fn hash_domain_parts(domain: &[u8], bytes: &[u8]) -> ObjectHash {
     hash.update(&bytes[copied..]);
     ObjectHash(*hash.finalize().as_bytes())
 }
+/// Identity of an object: a BLAKE3 hash of its canonical form.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ObjectHash(pub [u8; 32]);
 impl ObjectHash {
+    /// BLAKE3 hash of bytes that are in canonical form already.
     pub fn digest(bytes: &[u8]) -> Self {
         Self(*blake3::hash(bytes).as_bytes())
     }
@@ -95,32 +118,47 @@ impl std::fmt::Display for ObjectHash {
         Ok(())
     }
 }
+/// Where the frame of an object is in a file.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ChunkAddress {
+    /// Offset of the frame.
     pub offset: u64,
+    /// Length of the frame, without padding.
     pub length: u32,
 }
+/// A link to an object: what it is, and where one copy of it is stored.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ObjectRef {
+    /// Identity of the object.
     pub hash: ObjectHash,
+    /// Place of the copy.
     pub address: ChunkAddress,
 }
+/// An object with its content.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CanonicalObject {
+    /// What the object is. Kinds 1 to 9 belong to the core.
     pub kind: u16,
+    /// Version of the kind's schema.
     pub version: u16,
+    /// The body.
     pub bytes: Vec<u8>,
+    /// Links to other objects, in the order that the body refers to.
     pub children: Vec<ObjectRef>,
 }
 /// Borrowed canonical parts. A staging store can expose immutable arena storage
 /// for the duration of a visit without constructing an owned object.
 #[derive(Clone, Copy)]
 pub struct ObjectView<'a> {
+    /// What the object is.
     pub kind: u16,
+    /// Version of the kind's schema.
     pub version: u16,
+    /// The body.
     pub bytes: &'a [u8],
+    /// Links to other objects.
     pub children: &'a [ObjectRef],
 }
 impl<'a> From<&'a CanonicalObject> for ObjectView<'a> {
@@ -134,9 +172,11 @@ impl<'a> From<&'a CanonicalObject> for ObjectView<'a> {
     }
 }
 impl ObjectView<'_> {
+    /// Length of the canonical form.
     pub fn canonical_len(&self) -> usize {
         8 + 32 * self.children.len() + self.bytes.len()
     }
+    /// Compute the object's identity.
     pub fn hash(&self) -> ObjectHash {
         hash_object_parts(self.kind, self.version, self.bytes, self.children)
     }
@@ -145,6 +185,7 @@ impl ObjectView<'_> {
     pub fn validate(&self) -> Result<()> {
         schema::validate_core_shape(self.kind, self.version, self.bytes, self.children.len())
     }
+    /// Copy the object.
     pub fn to_owned(&self) -> CanonicalObject {
         CanonicalObject {
             kind: self.kind,
@@ -160,9 +201,12 @@ impl CanonicalObject {
     pub fn validate_size(&self) -> Result<()> {
         check_input(&self.bytes, &self.children)
     }
+    /// Length of the canonical form.
     pub fn canonical_len(&self) -> usize {
         8 + 32 * self.children.len() + self.bytes.len()
     }
+    /// The canonical form: the bytes that the identity covers. It holds the
+    /// identities of the children, but not where they are stored.
     pub fn canonical_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.canonical_len());
         self.write_canonical(&mut out);
@@ -187,6 +231,7 @@ impl CanonicalObject {
         out.extend_from_slice(bytes);
     }
 
+    /// Compute the object's identity.
     pub fn hash(&self) -> ObjectHash {
         Self::hash_parts(self.kind, self.version, &self.bytes, &self.children)
     }
@@ -203,7 +248,7 @@ impl CanonicalObject {
 
 const OBJECT_HASH_DOMAIN: &[u8] = b"SAC1/object\0";
 const OBJECT_HASH_HEADER: usize = OBJECT_HASH_DOMAIN.len() + 8;
-const OBJECT_HASH_BATCH_BYTES: usize = 4096;
+const OBJECT_HASH_BATCH_BYTES: usize = 8192;
 
 // Batch short child IDs into full BLAKE3 chunks without retaining heap scratch.
 // Large bodies stream directly after filling the last partially occupied batch.
@@ -277,8 +322,11 @@ pub struct RewriteSource {
 /// selected trailer. Different pins may share identity but have smaller ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PhysicalReadScope {
+    /// Distinguishes this store from every other one in the process.
     pub identity: u64,
+    /// Offset of the first readable frame.
     pub first: u64,
+    /// Offset after the last readable frame.
     pub end: u64,
 }
 
@@ -322,9 +370,11 @@ pub(crate) struct EncodedPayload<'a> {
     bytes: &'a [u8],
 }
 impl VerifiedObjectView<'_> {
+    /// The identity, which was checked.
     pub fn hash(&self) -> ObjectHash {
         self.hash
     }
+    /// The object.
     pub fn object(&self) -> ObjectView<'_> {
         self.object
     }
@@ -358,12 +408,15 @@ impl PreparedObject {
     }
 }
 impl VerifiedObject {
+    /// The identity, which was checked.
     pub fn hash(&self) -> ObjectHash {
         self.hash
     }
+    /// The object.
     pub fn object(&self) -> &CanonicalObject {
         &self.object
     }
+    /// Borrow the object together with its checked identity.
     pub fn view(&self) -> VerifiedObjectView<'_> {
         VerifiedObjectView {
             hash: self.hash,
@@ -377,6 +430,8 @@ impl VerifiedObject {
     fn validate_children(&self, children: &[ObjectRef]) -> Result<()> {
         self.view().validate_children(children)
     }
+    /// The same object with its children at other places. Their identities must
+    /// be equal.
     pub fn relocated(&self, children: &[ObjectRef]) -> Result<CanonicalObject> {
         self.validate_children(children)?;
         Ok(CanonicalObject {
@@ -388,8 +443,11 @@ impl VerifiedObject {
     }
 }
 
+/// A place that holds objects by identity.
 pub trait ObjectStore {
+    /// Read an object and check that it is the one that the reference names.
     fn get(&self, reference: ObjectRef) -> Result<CanonicalObject>;
+    /// Like [`Self::get`], for stores that share decoded objects.
     fn get_shared(&self, reference: ObjectRef) -> Result<Arc<CanonicalObject>> {
         self.get(reference).map(Arc::new)
     }
@@ -467,6 +525,8 @@ pub trait ObjectStore {
     fn validate_reference(&self, reference: ObjectRef) -> Result<()> {
         self.get_verified_shared(reference).map(|_| ())
     }
+    /// Where this store holds an object of another native store, if it knows
+    /// without reading.
     #[cfg(feature = "native")]
     fn rehint_native(
         &self,
@@ -475,6 +535,8 @@ pub trait ObjectStore {
     ) -> Result<Option<ObjectRef>> {
         Ok(None)
     }
+    /// A number that distinguishes this store in the process, if it has a
+    /// stable one.
     fn physical_identity(&self) -> Option<u64> {
         None
     }
@@ -485,9 +547,13 @@ pub trait ObjectStore {
     fn physical_read_scope(&self) -> Option<PhysicalReadScope> {
         None
     }
+    /// Objects that a stored object needs for decoding, apart from its
+    /// children.
     fn physical_dependencies(&self, _reference: ObjectRef) -> Result<Vec<ObjectRef>> {
         Ok(Vec::new())
     }
+    /// Store an object after its children, and return its reference. An object
+    /// that is present already can be reused.
     fn put(
         &mut self,
         kind: u16,
@@ -602,6 +668,7 @@ pub trait ObjectStore {
     ) -> Result<ObjectRef> {
         self.put(kind, version, bytes, children)
     }
+    /// Store several objects without children. The result has their order.
     fn put_bulk(
         &mut self,
         kind: u16,
@@ -618,11 +685,16 @@ pub trait ObjectStore {
 /// Transitional source-level constructor. SAC1 persists only the incarnation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
+    /// Ignored.
     pub lineage: [u8; 16],
+    /// The incarnation of a live file: random bytes that distinguish it from
+    /// others.
     pub instance: [u8; 16],
+    /// Must be zero.
     pub optional_features: u64,
 }
 impl Header {
+    /// A header without optional features.
     pub fn new(lineage: [u8; 16], instance: [u8; 16]) -> Self {
         Self {
             lineage,
@@ -630,6 +702,7 @@ impl Header {
             optional_features: 0,
         }
     }
+    /// The preamble that a live file with this header has.
     pub fn preamble(self) -> Result<Preamble> {
         if self.optional_features != 0 {
             return Err(Error::Unsupported("legacy header feature bits".into()));
@@ -637,21 +710,32 @@ impl Header {
         Preamble::live(self.instance)
     }
 }
+/// The commit that a file currently selects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Publication {
+    /// Counts the publications of a live file. A sealed archive has 1.
     pub generation: u64,
+    /// The commit object.
     pub root: ObjectRef,
+    /// Offset after the last byte that belongs to this publication.
     pub committed_end: u64,
 }
+/// A byte range that holds an object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadRequest {
+    /// Offset in the file.
     pub offset: u64,
+    /// Length in bytes.
     pub length: u32,
 }
+/// What a [`Reader`] has read so far.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReadStatistics {
+    /// Objects that were requested.
     pub requests: u64,
+    /// Stored bytes of these objects.
     pub requested_bytes: u64,
+    /// Canonical bytes after decoding.
     pub decoded_bytes: u64,
 }
 #[derive(Default, Debug)]
@@ -661,14 +745,19 @@ struct Counters {
     decoded_bytes: std::sync::atomic::AtomicU64,
 }
 
+/// A source of bytes with random access, such as a file, memory or a server.
 pub trait ReadAt {
+    /// Total number of bytes.
     fn len(&self) -> Result<u64>;
+    /// Fill `bytes` from `offset`. A range that the source does not have is an
+    /// error.
     fn read_exact_at(&self, offset: u64, bytes: &mut [u8]) -> Result<()>;
     /// Optionally borrow the exact bytes that a positional read would return.
     /// Returning `None` falls back to `read_exact_at`.
     fn slice_at(&self, _offset: u64, _length: usize) -> Option<&[u8]> {
         None
     }
+    /// Whether the source has no bytes.
     fn is_empty(&self) -> Result<bool> {
         self.len().map(|n| n == 0)
     }
@@ -745,10 +834,15 @@ impl ReadAt for std::fs::File {
     }
 }
 
+/// The structure of a file: its policy and the publication that it selects. It
+/// holds no data, and works with every [`ReadAt`].
 #[derive(Clone, Debug)]
 pub struct Reader {
+    /// The preamble.
     pub header: Preamble,
+    /// The selected publication, or `None` for a live file without any.
     pub publication: Option<Publication>,
+    /// Problems that opening worked around, such as a damaged slot.
     pub recovery_diagnostics: Vec<String>,
     pub(super) end: u64,
     trailer_offset: u64,
@@ -756,6 +850,7 @@ pub struct Reader {
     counters: Arc<Counters>,
 }
 impl Reader {
+    /// Assemble a reader from parts that the caller has validated.
     pub fn from_parts(
         header: Preamble,
         publication: Option<Publication>,
@@ -806,18 +901,37 @@ impl Reader {
             slot.generation == current.generation && slot.trailer_offset == self.trailer_offset
         }))
     }
+    /// Find and check the publication of a sealed or live file.
     pub fn open_at<S: ReadAt + ?Sized>(source: &S) -> Result<Self> {
         let len = source.len()?;
         if len < 128 {
             return Err(corrupt("short preamble"));
         }
         let mut bootstrap = Vec::new();
+        let decode_preamble = |raw: &[u8]| -> Result<Preamble> {
+            match Preamble::decode(raw) {
+                Ok(header) => Ok(header),
+                Err(error) => {
+                    if len >= BOOTSTRAP_SIZE as u64 {
+                        let mut magic = [0u8; 8];
+                        if source
+                            .read_exact_at(wire::PREAMBLE_SIZE as u64, &mut magic)
+                            .is_ok()
+                            && magic == wire::MAINTENANCE_MAGIC
+                        {
+                            return Err(Error::RecoveryRequired);
+                        }
+                    }
+                    Err(error)
+                }
+            }
+        };
         let header = if let Some(bytes) = source.slice_at(0, wire::PREAMBLE_SIZE) {
-            Preamble::decode(bytes)?
+            decode_preamble(bytes)?
         } else {
             bootstrap.resize(len.min(BOOTSTRAP_SIZE as u64) as usize, 0);
             source.read_exact_at(0, &mut bootstrap)?;
-            Preamble::decode(&bootstrap[..wire::PREAMBLE_SIZE])?
+            decode_preamble(&bootstrap[..wire::PREAMBLE_SIZE])?
         };
         let mut diagnostics = Vec::new();
         let (offset, slot) = if header.policy == LocatorPolicy::Sealed {
@@ -836,14 +950,19 @@ impl Reader {
                 source.read_exact_at(0, &mut bootstrap)?;
             }
             let mut selected = None;
+            let mut any_damaged = false;
             for attempt in 0..3 {
                 if attempt > 0 {
                     source.read_exact_at(0, &mut bootstrap)?;
                 }
                 diagnostics.clear();
                 let mut slots = Vec::new();
-                if Preamble::decode(&bootstrap[..128])? != header
-                    || bootstrap[128..PAGE_SIZE].iter().any(|b| *b != 0)
+                let fill = &bootstrap[wire::PREAMBLE_SIZE..PAGE_SIZE];
+                if fill.starts_with(&wire::MAINTENANCE_MAGIC) {
+                    return Err(Error::RecoveryRequired);
+                }
+                if Preamble::decode(&bootstrap[..wire::PREAMBLE_SIZE])? != header
+                    || fill.iter().any(|b| *b != 0)
                 {
                     return Err(corrupt("live bootstrap changed or padding"));
                 }
@@ -866,8 +985,13 @@ impl Reader {
                     selected = Some(*slot);
                     break;
                 }
+                any_damaged = !diagnostics.is_empty();
             }
-            let slot = selected.ok_or(Error::Busy)?;
+            let slot = match selected {
+                Some(slot) => slot,
+                None if any_damaged => return Err(Error::RecoveryRequired),
+                None => return Err(Error::Missing),
+            };
             (slot.trailer_offset, Some(slot))
         };
         let end = offset
@@ -931,6 +1055,7 @@ impl Reader {
         })?;
         Ok(reader)
     }
+    /// Read and check the commit and snapshot that the publication selects.
     pub fn admit_control<S: ReadAt + ?Sized>(&mut self, source: &S) -> Result<()> {
         let root = self.publication.ok_or(Error::Missing)?.root;
         let start = wire::control_start(self.first_record_offset(), self.end)?;
@@ -953,18 +1078,23 @@ impl Reader {
         self.snapshot = Some(snapshot);
         Ok(())
     }
+    /// Offset of the first object.
     pub fn first_record_offset(&self) -> u64 {
         self.header.first_record_offset()
     }
+    /// Offset of the trailer that the publication ends with.
     pub fn trailer_offset(&self) -> u64 {
         self.trailer_offset
     }
+    /// Offset after the publication. Later bytes are not part of it.
     pub fn committed_end(&self) -> u64 {
         self.end
     }
+    /// The snapshot that the commit selects.
     pub fn snapshot(&self) -> Option<ObjectRef> {
         self.snapshot
     }
+    /// The range to read for an object, after a check of its address.
     pub fn request(&self, reference: ObjectRef) -> Result<ReadRequest> {
         validate_address(
             reference.address,
@@ -981,6 +1111,7 @@ impl Reader {
             length: reference.address.length,
         })
     }
+    /// Check and decode the stored bytes of an object.
     pub fn decode(&self, reference: ObjectRef, bytes: &[u8]) -> Result<CanonicalObject> {
         let object = decode_frame(
             reference,
@@ -994,6 +1125,7 @@ impl Reader {
         );
         Ok(object)
     }
+    /// Read an object from `source`.
     pub fn get_at<S: ReadAt + ?Sized>(
         &self,
         source: &S,
@@ -1060,6 +1192,7 @@ impl Reader {
         );
         Ok(view)
     }
+    /// Requests and bytes so far.
     pub fn statistics(&self) -> ReadStatistics {
         use std::sync::atomic::Ordering::Relaxed;
         ReadStatistics {
@@ -1069,17 +1202,625 @@ impl Reader {
         }
     }
 }
+/// Reads objects from any [`ReadAt`]. It cannot write.
 pub struct PositionalStore<S: ReadAt> {
+    /// The bytes of the file.
     pub source: S,
     reader: Reader,
 }
 impl<S: ReadAt> PositionalStore<S> {
+    /// Find the publication of the file in `source`.
     pub fn open(source: S) -> Result<Self> {
         let reader = Reader::open_at(&source)?;
         Ok(Self { source, reader })
     }
+    /// The structure of the file.
     pub fn reader(&self) -> &Reader {
         &self.reader
+    }
+    /// Validate the full physical record stream (`first_record_offset..committed_end`)
+    /// and every object reachable from the selected commit, matching
+    /// `NativeReader::validate_with_limits` for any [`ReadAt`] source (including HTTP).
+    ///
+    /// Performs a single linear sequential sweep over the source when possible
+    /// (decoding each frame at most once with compact `validation::Fact` and
+    /// `profile_root_digest` role checks), eliminating repeated HTTP range
+    /// fetches and duplicate frame decodes.
+    pub fn validate_physical_with_limits(
+        &self,
+        limits: &resources::Limits,
+    ) -> Result<ValidationReport> {
+        let first = self.reader.first_record_offset();
+        let end = self.reader.committed_end();
+        if self.reader.header.policy == LocatorPolicy::Sealed
+            || end.saturating_sub(first) <= limits.max_source_bytes
+        {
+            self.validate_physical_single_pass(limits)
+        } else {
+            self.validate_physical_live_sparse(limits)
+        }
+    }
+
+    /// Single sequential pass across `first_record_offset..committed_end`:
+    /// reads every byte at most once (coalesced sequentially for HTTP
+    /// `ReadAhead`), verifies framing, padding, trailers, and decodes each
+    /// frame once while recording compact facts and profile-root digests.
+    fn validate_physical_single_pass(
+        &self,
+        limits: &resources::Limits,
+    ) -> Result<ValidationReport> {
+        const STREAM_WINDOW: usize = 256 * 1024;
+        struct SequentialReader<'a, S: ReadAt> {
+            source: &'a S,
+            end: u64,
+            buf: Vec<u8>,
+            pos: usize,
+            filled: usize,
+            cursor: u64,
+            read_bytes: u64,
+            max_source_bytes: u64,
+        }
+        impl<'a, S: ReadAt> SequentialReader<'a, S> {
+            fn new(source: &'a S, start: u64, end: u64, max_source_bytes: u64) -> Self {
+                Self {
+                    source,
+                    end,
+                    buf: Vec::new(),
+                    pos: 0,
+                    filled: 0,
+                    cursor: start,
+                    read_bytes: 0,
+                    max_source_bytes,
+                }
+            }
+            fn charge(&mut self, n: u64) -> Result<()> {
+                self.read_bytes = self
+                    .read_bytes
+                    .checked_add(n)
+                    .ok_or(Error::Limit("validation source bytes"))?;
+                if self.read_bytes > self.max_source_bytes {
+                    return Err(Error::Limit("validation source bytes"));
+                }
+                Ok(())
+            }
+            fn read_exact(&mut self, mut dst: &mut [u8]) -> Result<()> {
+                while !dst.is_empty() {
+                    let avail = self.filled - self.pos;
+                    if avail > 0 {
+                        let take = avail.min(dst.len());
+                        dst[..take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+                        self.pos += take;
+                        dst = &mut dst[take..];
+                        continue;
+                    }
+                    let remaining = self.end.saturating_sub(self.cursor);
+                    if (dst.len() as u64) > remaining {
+                        return Err(corrupt("truncated physical record"));
+                    }
+                    if dst.len() >= STREAM_WINDOW {
+                        self.charge(dst.len() as u64)?;
+                        self.source.read_exact_at(self.cursor, dst)?;
+                        self.cursor += dst.len() as u64;
+                        return Ok(());
+                    }
+                    let want = (remaining as usize).min(STREAM_WINDOW);
+                    self.buf.resize(want, 0);
+                    self.charge(want as u64)?;
+                    self.source
+                        .read_exact_at(self.cursor, &mut self.buf[..want])?;
+                    self.cursor += want as u64;
+                    self.pos = 0;
+                    self.filled = want;
+                }
+                Ok(())
+            }
+        }
+
+        enum FrameStatus {
+            Decoded {
+                fact: validation::Fact,
+                canonical_len: u32,
+                edge_start: usize,
+                edge_len: u16,
+            },
+            Deferred,
+            Failed,
+        }
+
+        let started = std::time::Instant::now();
+        let first = self.reader.first_record_offset();
+        let end = self.reader.committed_end();
+        let mut stream = SequentialReader::new(&self.source, first, end, limits.max_source_bytes);
+        let mut offset = first;
+        let mut records = 0u64;
+        let mut offsets: Vec<u64> = Vec::new();
+        let mut spans: Vec<u32> = Vec::new();
+        let mut ids: Vec<[u8; 32]> = Vec::new();
+        let mut states: Vec<FrameStatus> = Vec::new();
+        let mut edges: Vec<u32> = Vec::new();
+        let mut profile_roots = std::collections::HashMap::<usize, [u8; 32]>::new();
+        let mut frame_errors = std::collections::HashMap::<usize, Error>::new();
+        let mut frame_buf = Vec::<u8>::new();
+        let mut decoder = wire::FrameDecoder::default();
+        let mut children_scratch = Vec::<ObjectRef>::new();
+        let mut roles_scratch = Vec::<validation::Role>::new();
+        let mut pass_decoded = 0u64;
+
+        let check_memory =
+            |frames_len: usize, edges_len: usize, profiles_len: usize| -> Result<()> {
+                let mem = frames_len
+                    .saturating_mul(56)
+                    .saturating_add(edges_len.saturating_mul(4))
+                    .saturating_add(profiles_len.saturating_mul(48));
+                if mem > limits.max_memory_bytes {
+                    return Err(Error::Limit("validation inventory memory"));
+                }
+                Ok(())
+            };
+
+        while offset < end {
+            records = records
+                .checked_add(1)
+                .ok_or(Error::Limit("physical records"))?;
+            if records > limits.max_frames {
+                return Err(Error::Limit("physical records"));
+            }
+            if started.elapsed() > limits.max_elapsed {
+                return Err(Error::Limit("validation elapsed work"));
+            }
+            if end - offset < 56 {
+                return Err(corrupt("truncated physical record"));
+            }
+            let mut header = [0u8; 56];
+            stream.read_exact(&mut header)?;
+            let span = if &header[..8] == b"SAC1END\0" {
+                if self.reader.header.policy == LocatorPolicy::Sealed
+                    && offset != self.reader.trailer_offset()
+                {
+                    return Err(corrupt("sealed stream has an extra trailer"));
+                }
+                if offset.checked_add(160).is_none_or(|n| n > end) {
+                    return Err(corrupt("physical trailer crosses selected extent"));
+                }
+                let mut raw = [0u8; 160];
+                raw[..56].copy_from_slice(&header);
+                stream.read_exact(&mut raw[56..])?;
+                let trailer = Trailer::decode(&raw, &self.reader.header, offset, end)?;
+                if trailer.committed_end != offset + 160 {
+                    return Err(corrupt("physical trailer extent"));
+                }
+                160u64
+            } else {
+                let span = wire::frame_span(&header)? as u64;
+                if offset.checked_add(span).is_none_or(|n| n > end) {
+                    return Err(corrupt("frame crosses selected extent"));
+                }
+                let frame_index = offsets.len();
+                check_memory(frame_index + 1, edges.len(), profile_roots.len())?;
+                frame_buf.resize(span as usize, 0);
+                frame_buf[..56].copy_from_slice(&header);
+                stream.read_exact(&mut frame_buf[56..])?;
+                let children_count = u16::from_le_bytes(header[6..8].try_into().unwrap()) as usize;
+                let stored = wire::le32(&header, 8) as usize;
+                let used = 56 + stored + 12 * children_count;
+                if frame_buf[used..].iter().any(|b| *b != 0) {
+                    return Err(corrupt("physical frame padding"));
+                }
+                let id: [u8; 32] = header[16..48].try_into().unwrap();
+                offsets.push(offset);
+                spans.push(span as u32);
+                ids.push(id);
+
+                let decoded_len = u64::from(wire::le32(&header, 12));
+                let reference = ObjectRef {
+                    hash: ObjectHash(id),
+                    address: ChunkAddress {
+                        offset,
+                        length: span as u32,
+                    },
+                };
+                if pass_decoded.saturating_add(decoded_len) > limits.max_decoded_bytes {
+                    states.push(FrameStatus::Deferred);
+                } else {
+                    match decoder.decode(reference, &frame_buf[..span as usize], first, end) {
+                        Ok(view) => {
+                            pass_decoded = pass_decoded.saturating_add(view.canonical_len() as u64);
+                            let status = (|| -> Result<FrameStatus> {
+                                let fact = validation::Fact::from_frame(&view)?;
+                                if let Some(digest) =
+                                    schema::profile_root_digest(view.kind, view.version, view.body)
+                                {
+                                    profile_roots.insert(frame_index, digest);
+                                }
+                                let count = view.child_count();
+                                children_scratch.clear();
+                                children_scratch.extend((0..count).map(|i| view.child(i).unwrap()));
+                                roles_scratch.clear();
+                                roles_scratch.resize(count, validation::Role::ANY);
+                                let edge_start = edges.len();
+                                let mut deferred_child = false;
+                                for &child in &children_scratch {
+                                    let child_idx = offsets
+                                        .binary_search(&child.address.offset)
+                                        .map_err(|_| {
+                                            corrupt("reachable locator is not a top-level frame")
+                                        })?;
+                                    if spans[child_idx] != child.address.length {
+                                        return Err(corrupt("reachable locator span"));
+                                    }
+                                    if ids[child_idx] != child.hash.0 {
+                                        return Err(corrupt("frame expected ID"));
+                                    }
+                                    if matches!(states[child_idx], FrameStatus::Deferred) {
+                                        deferred_child = true;
+                                    }
+                                    edges.push(child_idx as u32);
+                                }
+                                check_memory(offsets.len(), edges.len(), profile_roots.len())?;
+                                if deferred_child {
+                                    edges.truncate(edge_start);
+                                    return Ok(FrameStatus::Deferred);
+                                }
+                                let parent = ObjectView {
+                                    kind: view.kind,
+                                    version: view.version,
+                                    bytes: view.body,
+                                    children: &children_scratch,
+                                };
+                                let mut profile_checks: Vec<(usize, [u8; 32])> = Vec::new();
+                                schema::visit_core_roles(parent, |child_slot, role| {
+                                    if let Some(required) = validation::Role::from_core(role) {
+                                        return roles_scratch[child_slot].merge(required);
+                                    }
+                                    if let schema::CoreRole::Profile { namespace, version } = role {
+                                        let child_idx = edges[edge_start + child_slot] as usize;
+                                        profile_checks.push((
+                                            child_idx,
+                                            schema::profile_binding_digest(namespace, version),
+                                        ));
+                                        return roles_scratch[child_slot].merge(
+                                            validation::Role::from_core(schema::CoreRole::Kinds(
+                                                8, 8,
+                                            ))
+                                            .unwrap(),
+                                        );
+                                    }
+                                    Ok(())
+                                })?;
+                                for (slot, &role) in roles_scratch.iter().enumerate() {
+                                    let child_idx = edges[edge_start + slot] as usize;
+                                    match states[child_idx] {
+                                        FrameStatus::Decoded { fact, .. } => role.check(fact)?,
+                                        // Let the reachability walk descend to `child_idx` so it
+                                        // surfaces the exact original child error (Limit/Unsupported/Corrupt).
+                                        FrameStatus::Failed => {}
+                                        FrameStatus::Deferred => unreachable!(),
+                                    }
+                                }
+                                for (child_idx, expected) in profile_checks {
+                                    if matches!(states[child_idx], FrameStatus::Decoded { .. })
+                                        && profile_roots.get(&child_idx) != Some(&expected)
+                                    {
+                                        return Err(corrupt(
+                                            "profile declaration root binding mismatch",
+                                        ));
+                                    }
+                                }
+                                Ok(FrameStatus::Decoded {
+                                    fact,
+                                    canonical_len: view.canonical_len() as u32,
+                                    edge_start,
+                                    edge_len: count as u16,
+                                })
+                            })();
+                            match status {
+                                Ok(decoded) => states.push(decoded),
+                                Err(error) => {
+                                    frame_errors.insert(frame_index, error);
+                                    states.push(FrameStatus::Failed);
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            frame_errors.insert(frame_index, error);
+                            states.push(FrameStatus::Failed);
+                        }
+                    }
+                }
+                span
+            };
+            offset = offset
+                .checked_add(span)
+                .ok_or(Error::Limit("physical extent"))?;
+        }
+        if offset != end {
+            return Err(corrupt("physical selected end"));
+        }
+
+        // Release sequential stream buffer before the tiny reachability walk.
+        drop(stream);
+        let Some(root) = self.reader.publication.map(|p| p.root) else {
+            return Ok(ValidationReport::default());
+        };
+        let root_idx = offsets
+            .binary_search(&root.address.offset)
+            .map_err(|_| corrupt("reachable locator is not a top-level frame"))?;
+        if spans[root_idx] != root.address.length {
+            return Err(corrupt("reachable locator span"));
+        }
+        if ids[root_idx] != root.hash.0 {
+            return Err(corrupt("frame expected ID"));
+        }
+
+        // Fast reachability DFS over the already-authenticated frame graph.
+        // Only deferred frames (when unreachable frames exceeded max_decoded_bytes)
+        // require fallback reads, and each such frame is still decoded at most once.
+        let mut seen = vec![false; offsets.len()];
+        let mut stack: Vec<(usize, usize)> = vec![(root_idx, 0)];
+        let mut report = ValidationReport::default();
+        let mut visited_edges = 0u64;
+        while let Some((idx, depth)) = stack.pop() {
+            if started.elapsed() > limits.max_elapsed {
+                return Err(Error::Limit("validation elapsed work"));
+            }
+            if depth > limits.max_frames as usize || visited_edges >= limits.max_edges {
+                return Err(Error::Limit("closure traversal"));
+            }
+            visited_edges += 1;
+            if seen[idx] {
+                continue;
+            }
+            seen[idx] = true;
+            match states[idx] {
+                FrameStatus::Decoded {
+                    canonical_len,
+                    edge_start,
+                    edge_len,
+                    ..
+                } => {
+                    report.objects += 1;
+                    report.decoded_bytes = report
+                        .decoded_bytes
+                        .checked_add(u64::from(canonical_len))
+                        .ok_or(Error::Limit("decoded bytes"))?;
+                    if report.objects > limits.max_frames
+                        || report.decoded_bytes > limits.max_decoded_bytes
+                    {
+                        return Err(Error::Limit("closure objects or bytes"));
+                    }
+                    let children = &edges[edge_start..edge_start + usize::from(edge_len)];
+                    for &child_idx in children {
+                        stack.push((child_idx as usize, depth + 1));
+                    }
+                }
+                FrameStatus::Failed => {
+                    return Err(frame_errors
+                        .remove(&idx)
+                        .unwrap_or_else(|| corrupt("reachable frame failed authentication")));
+                }
+                FrameStatus::Deferred => {
+                    return self.validate_physical_live_sparse(limits);
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// Fallback for live archives whose total length exceeds `max_source_bytes`
+    /// (many unreachable generations) or whose unreachable frames tripped the
+    /// sequential decoded-bytes cap. Scans headers/padding first, then verifies
+    /// the reachable closure while caching compact `Fact` and `profile_root_digest`
+    /// per authenticated frame so every reachable object is fetched and decoded
+    /// at most once.
+    fn validate_physical_live_sparse(
+        &self,
+        limits: &resources::Limits,
+    ) -> Result<ValidationReport> {
+        let started = std::time::Instant::now();
+        let first = self.reader.first_record_offset();
+        let end = self.reader.committed_end();
+        let mut offset = first;
+        let mut records = 0u64;
+        let mut source_bytes = 0u64;
+        let mut inventory = BTreeMap::<u64, (u32, [u8; 32])>::new();
+        let charge_source = |used: &mut u64, amount: u64| -> Result<()> {
+            *used = used
+                .checked_add(amount)
+                .ok_or(Error::Limit("validation source bytes"))?;
+            if *used > limits.max_source_bytes {
+                return Err(Error::Limit("validation source bytes"));
+            }
+            Ok(())
+        };
+        while offset < end {
+            records = records
+                .checked_add(1)
+                .ok_or(Error::Limit("physical records"))?;
+            if records > limits.max_frames {
+                return Err(Error::Limit("physical records"));
+            }
+            if started.elapsed() > limits.max_elapsed {
+                return Err(Error::Limit("validation elapsed work"));
+            }
+            if end - offset < 56 {
+                return Err(corrupt("truncated physical record"));
+            }
+            let mut header = [0u8; 56];
+            charge_source(&mut source_bytes, 56)?;
+            self.source.read_exact_at(offset, &mut header)?;
+            let span = if &header[..8] == b"SAC1END\0" {
+                if self.reader.header.policy == LocatorPolicy::Sealed
+                    && offset != self.reader.trailer_offset()
+                {
+                    return Err(corrupt("sealed stream has an extra trailer"));
+                }
+                if offset.checked_add(160).is_none_or(|n| n > end) {
+                    return Err(corrupt("physical trailer crosses selected extent"));
+                }
+                let mut raw = [0u8; 160];
+                raw[..56].copy_from_slice(&header);
+                charge_source(&mut source_bytes, 160 - 56)?;
+                self.source.read_exact_at(offset + 56, &mut raw[56..])?;
+                let trailer = Trailer::decode(&raw, &self.reader.header, offset, end)?;
+                if trailer.committed_end != offset + 160 {
+                    return Err(corrupt("physical trailer extent"));
+                }
+                160u64
+            } else {
+                let span = wire::frame_span(&header)? as u64;
+                if offset.checked_add(span).is_none_or(|n| n > end) {
+                    return Err(corrupt("frame crosses selected extent"));
+                }
+                if inventory.len().saturating_add(1).saturating_mul(56) > limits.max_memory_bytes {
+                    return Err(Error::Limit("validation inventory memory"));
+                }
+                inventory.insert(offset, (span as u32, header[16..48].try_into().unwrap()));
+                let children = u16::from_le_bytes(header[6..8].try_into().unwrap()) as u64;
+                let stored = wire::le32(&header, 8) as u64;
+                let used = 56 + stored + 12 * children;
+                let pad = span - used;
+                if pad > 0 {
+                    let mut bytes = [0u8; 7];
+                    charge_source(&mut source_bytes, pad)?;
+                    self.source
+                        .read_exact_at(offset + used, &mut bytes[..pad as usize])?;
+                    if bytes[..pad as usize].iter().any(|b| *b != 0) {
+                        return Err(corrupt("physical frame padding"));
+                    }
+                }
+                span
+            };
+            offset = offset
+                .checked_add(span)
+                .ok_or(Error::Limit("physical extent"))?;
+        }
+        if offset != end {
+            return Err(corrupt("physical selected end"));
+        }
+
+        let mut stack: Vec<(ObjectRef, validation::Role, Option<[u8; 32]>, usize)> = self
+            .reader
+            .publication
+            .map(|p| p.root)
+            .into_iter()
+            .map(|r| (r, validation::Role::ANY, None, 0usize))
+            .collect();
+        let mut facts =
+            std::collections::HashMap::<ObjectRef, (validation::Fact, Option<[u8; 32]>)>::new();
+        let mut frame_buf = Vec::<u8>::new();
+        let mut decoder = wire::FrameDecoder::default();
+        let mut children_scratch = Vec::<ObjectRef>::new();
+        let mut roles_scratch = Vec::<validation::Role>::new();
+        let mut profiles_scratch = Vec::<Option<[u8; 32]>>::new();
+        let mut report = ValidationReport::default();
+        let mut edges = 0u64;
+
+        while let Some((r, required_role, required_profile, depth)) = stack.pop() {
+            if started.elapsed() > limits.max_elapsed {
+                return Err(Error::Limit("validation elapsed work"));
+            }
+            if depth > limits.max_frames as usize || edges >= limits.max_edges {
+                return Err(Error::Limit("closure traversal"));
+            }
+            edges += 1;
+            let (expected_span, expected_id) = inventory
+                .get(&r.address.offset)
+                .copied()
+                .ok_or_else(|| corrupt("reachable locator is not a top-level frame"))?;
+            if expected_span != r.address.length {
+                return Err(corrupt("reachable locator span"));
+            }
+            if expected_id != r.hash.0 {
+                return Err(corrupt("frame expected ID"));
+            }
+            if let Some(&(fact, profile_digest)) = facts.get(&r) {
+                required_role.check(fact)?;
+                if let Some(expected) = required_profile
+                    && profile_digest != Some(expected)
+                {
+                    return Err(corrupt("profile declaration root binding mismatch"));
+                }
+                continue;
+            }
+            charge_source(&mut source_bytes, u64::from(r.address.length))?;
+            frame_buf.resize(r.address.length as usize, 0);
+            self.source
+                .read_exact_at(r.address.offset, &mut frame_buf)?;
+            let view = decoder.decode(r, &frame_buf, first, end)?;
+            let fact = validation::Fact::from_frame(&view)?;
+            let profile_digest = schema::profile_root_digest(view.kind, view.version, view.body);
+            required_role.check(fact)?;
+            if let Some(expected) = required_profile
+                && profile_digest != Some(expected)
+            {
+                return Err(corrupt("profile declaration root binding mismatch"));
+            }
+            facts.insert(r, (fact, profile_digest));
+            report.objects += 1;
+            report.decoded_bytes = report
+                .decoded_bytes
+                .checked_add(view.canonical_len() as u64)
+                .ok_or(Error::Limit("decoded bytes"))?;
+            if report.objects > limits.max_frames || report.decoded_bytes > limits.max_decoded_bytes
+            {
+                return Err(Error::Limit("closure objects or bytes"));
+            }
+            let count = view.child_count();
+            let resident = inventory
+                .len()
+                .saturating_mul(56)
+                .saturating_add(facts.len().saturating_mul(96))
+                .saturating_add(stack.len().saturating_add(count).saturating_mul(112));
+            if resident > limits.max_memory_bytes {
+                return Err(Error::Limit("closure index memory"));
+            }
+            if count == 0 {
+                continue;
+            }
+            children_scratch.clear();
+            children_scratch.extend((0..count).map(|i| view.child(i).unwrap()));
+            roles_scratch.clear();
+            roles_scratch.resize(count, validation::Role::ANY);
+            profiles_scratch.clear();
+            profiles_scratch.resize(count, None);
+            let parent = ObjectView {
+                kind: view.kind,
+                version: view.version,
+                bytes: view.body,
+                children: &children_scratch,
+            };
+            schema::visit_core_roles(parent, |slot, role| {
+                if let Some(required) = validation::Role::from_core(role) {
+                    return roles_scratch[slot].merge(required);
+                }
+                if let schema::CoreRole::Profile { namespace, version } = role {
+                    let digest = schema::profile_binding_digest(namespace, version);
+                    if let Some(prev) = profiles_scratch[slot]
+                        && prev != digest
+                    {
+                        return Err(corrupt("profile declaration root binding mismatch"));
+                    }
+                    profiles_scratch[slot] = Some(digest);
+                    return roles_scratch[slot].merge(
+                        validation::Role::from_core(schema::CoreRole::Kinds(8, 8)).unwrap(),
+                    );
+                }
+                Ok(())
+            })?;
+            for i in 0..count {
+                let child = children_scratch[i];
+                if child
+                    .address
+                    .offset
+                    .checked_add(u64::from(child.address.length))
+                    .is_none_or(|child_end| child_end > r.address.offset)
+                {
+                    return Err(corrupt("closure child locator is not backward"));
+                }
+                stack.push((child, roles_scratch[i], profiles_scratch[i], depth + 1));
+            }
+        }
+        Ok(report)
     }
 }
 impl<S: ReadAt> ObjectStore for PositionalStore<S> {
@@ -1094,6 +1835,7 @@ impl<S: ReadAt> ObjectStore for PositionalStore<S> {
     }
 }
 
+/// A complete file in memory, for tests and small archives.
 #[derive(Clone)]
 pub struct MemoryStore {
     bytes: Vec<u8>,
@@ -1104,12 +1846,15 @@ pub struct MemoryStore {
     encoder: wire::FrameEncoder,
 }
 impl MemoryStore {
+    /// An empty live file.
     pub fn new(header: Header) -> Self {
         Self::with_preamble(header.preamble().expect("valid live Header"))
     }
+    /// An empty sealed archive. It accepts objects until its one publication.
     pub fn sealed() -> Self {
         Self::with_preamble(Preamble::sealed())
     }
+    /// An empty file with the given preamble.
     pub fn with_preamble(header: Preamble) -> Self {
         let mut bytes = vec![0; header.first_record_offset() as usize];
         bytes[..128].copy_from_slice(&header.encode());
@@ -1122,6 +1867,7 @@ impl MemoryStore {
             encoder: wire::FrameEncoder::default(),
         }
     }
+    /// Open the bytes of a file. Fails if its publication needs recovery.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
         let reader = Reader::open_at(&bytes)?;
         if !reader.recovery_diagnostics.is_empty() {
@@ -1140,15 +1886,19 @@ impl MemoryStore {
             encoder: wire::FrameEncoder::default(),
         })
     }
+    /// Zstandard level for new objects. Zero stores them as they are.
     pub fn set_compression_level(&mut self, level: i32) {
         self.compression_level = level;
     }
+    /// The bytes of the file.
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
+    /// The selected publication.
     pub fn root(&self) -> Option<Publication> {
         self.publication
     }
+    /// The structure of the file.
     pub fn reader(&self) -> Result<Reader> {
         Reader::open_at(&self.bytes)
     }
@@ -1181,6 +1931,7 @@ impl MemoryStore {
         self.bytes.extend_from_slice(frame);
         Ok(r)
     }
+    /// Publish a snapshot in a new commit.
     pub fn publish(&mut self, snapshot: ObjectRef) -> Result<Publication> {
         let selected = self.get_verified_shared(snapshot)?;
         if selected.kind != 2 {
@@ -1195,6 +1946,7 @@ impl MemoryStore {
         let commit = self.put(1, 1, &body, &[snapshot])?;
         self.publish_commit(commit)
     }
+    /// Publish a commit that is stored already.
     pub fn publish_commit(&mut self, reference: ObjectRef) -> Result<Publication> {
         let control = self.get_verified_shared(reference)?;
         validate_core_edges(&control, |child| self.get_verified_shared(child))?;
@@ -1279,6 +2031,7 @@ impl MemoryStore {
         self.publication = Some(publication);
         Ok(publication)
     }
+    /// Read and check everything that the publication reaches.
     pub fn validate(&self) -> Result<ValidationReport> {
         validate_closure(self, self.publication.map(|p| p.root))
     }
@@ -1331,10 +2084,14 @@ impl ObjectStore for MemoryStore {
     }
 }
 
+/// Bounds on a walk through an object graph.
 #[derive(Clone, Debug)]
 pub struct TraversalLimits {
+    /// Distinct objects.
     pub max_objects: u64,
+    /// Canonical bytes.
     pub max_decoded_bytes: u64,
+    /// Links between objects.
     pub max_edges: u64,
     /// Graph depth, independent of resource path depth. The finite object and
     /// index budgets usually bind first; traversal uses no Rust recursion.
@@ -1353,11 +2110,15 @@ impl Default for TraversalLimits {
         }
     }
 }
+/// What a validation covered.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct ValidationReport {
+    /// Objects that were checked.
     pub objects: u64,
+    /// Canonical bytes that were decoded and hashed.
     pub decoded_bytes: u64,
 }
+/// Check every object that `root` reaches, within the default limits.
 pub fn validate_closure<S: ObjectStore + ?Sized>(
     store: &S,
     root: Option<ObjectRef>,
@@ -1408,6 +2169,7 @@ pub fn validate_closure<S: ObjectStore + ?Sized>(
     }
     Ok(report)
 }
+/// Copy an object and everything that it reaches, and return its new reference.
 pub fn copy_closure<S: ObjectStore + ?Sized, D: ObjectStore + ?Sized>(
     source: &S,
     destination: &mut D,
@@ -1415,6 +2177,8 @@ pub fn copy_closure<S: ObjectStore + ?Sized, D: ObjectStore + ?Sized>(
 ) -> Result<ObjectRef> {
     copy_closure_with_cache(source, destination, root, &mut BTreeMap::new())
 }
+/// Like [`copy_closure`]. `copied` remembers objects between calls, so that
+/// they are copied once.
 pub fn copy_closure_with_cache<S: ObjectStore + ?Sized, D: ObjectStore + ?Sized>(
     source: &S,
     destination: &mut D,
@@ -1490,14 +2254,20 @@ pub fn copy_closure_with_cache<S: ObjectStore + ?Sized, D: ObjectStore + ?Sized>
     }
     copied.get(&root.hash).copied().ok_or(Error::Missing)
 }
+/// An order for the objects of a compacted file.
 #[derive(Default, Clone, Debug)]
 pub struct CompactionLayout {
+    /// Objects to place together at the front, for a fast start.
     pub front: Vec<ObjectHash>,
+    /// Groups of objects to place next to each other.
     pub bundles: Vec<Vec<ObjectHash>>,
 }
+/// Where the parts of a [`CompactionLayout`] ended up.
 #[derive(Default, Clone, Debug)]
 pub struct CompactionRanges {
+    /// Ranges of the front.
     pub front: Vec<ReadRequest>,
+    /// One range for each bundle.
     pub bundles: Vec<ReadRequest>,
 }
 
@@ -1513,6 +2283,8 @@ pub struct SealedWriter<W: Write> {
 /// canonical identity does not prescribe a compressor implementation or level.
 #[derive(Clone, Copy, Debug)]
 pub struct SealingOptions {
+    /// Zstandard level for objects that are encoded again. Zero stores them
+    /// raw.
     pub compression_level: i32,
     /// Reuse authenticated raw or compressed source payloads when available.
     /// The selected level applies to objects without an encoded capability.
@@ -1527,6 +2299,7 @@ impl Default for SealingOptions {
     }
 }
 impl<W: Write> SealedWriter<W> {
+    /// Begin a sealed archive on `output`.
     pub fn new(mut output: W) -> Result<Self> {
         output.write_all(&Preamble::sealed().encode())?;
         Ok(Self::after_prefix(output, 128))
@@ -1542,6 +2315,7 @@ impl<W: Write> SealedWriter<W> {
             encoder: wire::FrameEncoder::default(),
         }
     }
+    /// Zstandard level for new objects. Zero stores them as they are.
     pub fn set_compression_level(&mut self, level: i32) {
         self.compression_level = level;
     }
@@ -1550,9 +2324,11 @@ impl<W: Write> SealedWriter<W> {
     pub fn set_preserve_source_encoding(&mut self, preserve: bool) {
         self.encoder.preserve_source_encoding = preserve;
     }
+    /// Commit the snapshot and end the archive.
     pub fn finish(self, snapshot: ObjectRef) -> Result<W> {
         self.finish_attested(snapshot, None)
     }
+    /// Like [`Self::finish`], with a stored catalogue of attestations.
     pub fn finish_attested(
         mut self,
         snapshot: ObjectRef,
@@ -1688,17 +2464,30 @@ pub fn pack_snapshot<S: ObjectStore + ?Sized, W: Write>(
 ) -> Result<W> {
     pack_snapshot_with_limits(source, snapshot, output, resources::Limits::default())
 }
+/// Write a snapshot as a sealed archive, within the given limits.
 pub fn pack_snapshot_with_limits<S: ObjectStore + ?Sized, W: Write>(
     source: &S,
     snapshot: ObjectRef,
     output: W,
     limits: resources::Limits,
 ) -> Result<W> {
+    pack_snapshot_with_options(source, snapshot, output, limits, SealingOptions::default())
+}
+/// Write a snapshot as a sealed archive with an explicit encoding policy.
+pub fn pack_snapshot_with_options<S: ObjectStore + ?Sized, W: Write>(
+    source: &S,
+    snapshot: ObjectRef,
+    output: W,
+    limits: resources::Limits,
+    options: SealingOptions,
+) -> Result<W> {
     let object = source.get(snapshot)?;
     if object.kind != 2 || object.version != 1 {
         return Err(corrupt("pack needs snapshot"));
     }
     let mut writer = SealedWriter::new(output)?;
+    writer.set_compression_level(options.compression_level);
+    writer.set_preserve_source_encoding(options.preserve_source_encoding);
     let copied = resources::copy_snapshot(source, &mut writer, snapshot, limits)?;
     writer.finish(copied)
 }
@@ -1710,6 +2499,7 @@ pub fn pack_commit<S: ObjectStore + ?Sized, W: Write>(
 ) -> Result<W> {
     pack_commit_with_limits(source, commit, output, resources::Limits::default())
 }
+/// Write a commit, with its attestations, as a sealed archive.
 pub fn pack_commit_with_limits<S: ObjectStore + ?Sized, W: Write>(
     source: &S,
     commit: ObjectRef,

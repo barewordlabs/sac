@@ -132,6 +132,68 @@ fn damaged_latest_slot_is_reported_and_older_publication_recovered() {
     };
     source.bytes[PAGE_SIZE..2 * PAGE_SIZE].copy_from_slice(&bad.encode());
     assert!(source.reader().is_err());
+
+    // Empty live store (no slots populated) returns Missing, not Busy.
+    let empty = MemoryStore::new(Header::new([7; 16], [8; 16]));
+    assert!(matches!(empty.reader(), Err(Error::Missing)));
+
+    // Both live slots damaged returns RecoveryRequired, not Busy.
+    let mut both_damaged = MemoryStore::new(Header::new([9; 16], [10; 16]));
+    let root = snapshot(&mut both_damaged);
+    both_damaged.publish(root).unwrap();
+    both_damaged.publish(root).unwrap();
+    both_damaged.bytes[PAGE_SIZE + 100] ^= 1;
+    both_damaged.bytes[2 * PAGE_SIZE + 100] ^= 1;
+    assert!(matches!(
+        both_damaged.reader(),
+        Err(Error::RecoveryRequired)
+    ));
+}
+
+#[test]
+fn metadata_editor_canonicalizes_unsorted_maps_and_rejects_deep_or_duplicate_values() {
+    let mut store = MemoryStore::sealed();
+    let base = snapshot(&mut store);
+    let mut editor =
+        metadata::MetadataEditor::open(&mut store, base, resources::Limits::default()).unwrap();
+
+    // Unsorted Value::Map must succeed and serialize canonically.
+    let unsorted = cbor::Value::Map(vec![
+        cbor::MapEntry::text("z", cbor::Value::Uint(2)),
+        cbor::MapEntry::text("a", cbor::Value::Uint(1)),
+    ]);
+    assert!(editor.set("org.example.unsorted", &unsorted).unwrap());
+
+    // Duplicate keys must be rejected cleanly.
+    let dup = cbor::Value::Map(vec![
+        cbor::MapEntry::text("a", cbor::Value::Uint(1)),
+        cbor::MapEntry::text("a", cbor::Value::Uint(2)),
+    ]);
+    assert!(editor.set("org.example.dup", &dup).is_err());
+
+    // Deeply nested value must return Limit("CBOR nesting") without stack overflow.
+    let mut deep = cbor::Value::Null;
+    for _ in 0..1000 {
+        deep = cbor::Value::Array(vec![deep]);
+    }
+    assert!(matches!(
+        editor.set("org.example.deep", &deep),
+        Err(Error::Limit("CBOR nesting"))
+    ));
+    while let cbor::Value::Array(mut items) = deep {
+        deep = items.pop().unwrap_or(cbor::Value::Null);
+    }
+
+    let next = editor.finish().unwrap();
+    store.publish(next).unwrap();
+    let published = store.reader().unwrap().snapshot().unwrap();
+    let reader = metadata::MetadataReader::open(&store, published, resources::Limits::default())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        reader.get("org.example.unsorted").unwrap().unwrap(),
+        cbor::Value::map([("a", cbor::Value::Uint(1)), ("z", cbor::Value::Uint(2))])
+    );
 }
 
 #[test]

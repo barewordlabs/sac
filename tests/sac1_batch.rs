@@ -831,3 +831,192 @@ fn mixed_file_batches_reject_bad_descriptors_order_and_limits_atomically() {
     );
     assert_eq!(builder.directory_root(), Some(base));
 }
+
+/// Every directory page below `root`: its entries or children, and its size.
+fn pages(store: &impl ObjectStore, root: ObjectRef, leaves: &mut Vec<usize>, branches: &mut usize) {
+    let object = store.get(root).unwrap();
+    let V::Array(body) = sac::v1::cbor::decode(&object.bytes).unwrap() else {
+        panic!()
+    };
+    if object.kind == 3 {
+        leaves.push(body.len());
+        return;
+    }
+    *branches += 1;
+    let V::Array(rows) = &body[1] else { panic!() };
+    assert!(rows.len() >= 2);
+    for child in &object.children {
+        pages(store, *child, leaves, branches);
+    }
+}
+
+#[test]
+fn random_batches_of_puts_and_removals_agree_with_a_map() {
+    use std::collections::BTreeMap;
+    for (seed, page_limit) in [(1u64, 1024), (2, 2048), (3, 16 * 1024)] {
+        let mut state = seed;
+        let mut below = |limit: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % limit
+        };
+        let mut store = MemoryStore::sealed();
+        let mut root = None;
+        let mut model = BTreeMap::<ResourcePath, Vec<u8>>::new();
+        for step in 0..36 {
+            // Phases that mostly grow, mostly shrink and empty the tree.
+            let shrink = [1, 1, 6, 9, 2, 10][step / 6];
+            let mut edits = BTreeMap::new();
+            for _ in 0..below(500) {
+                let name = format!("{:04}", below(3000));
+                let path = match below(4) {
+                    0 => vec![b"nested".to_vec(), name.into_bytes()],
+                    _ => vec![name.into_bytes()],
+                };
+                let bytes = (below(10) >= shrink).then(|| vec![step as u8; below(40) as usize]);
+                edits.insert(path, bytes);
+            }
+            let removals: Vec<_> = edits
+                .iter()
+                .filter(|(_, bytes)| bytes.is_none())
+                .map(|(path, _)| path.clone())
+                .collect();
+            let puts: Vec<_> = edits
+                .iter()
+                .filter_map(|(path, bytes)| {
+                    let bytes = sac::v1::resources::FileContents::Inline(bytes.as_ref()?);
+                    Some((path.clone(), bytes, metadata()))
+                })
+                .collect();
+            let mut builder = match root {
+                Some(root) => ArchiveBuilder::from_directory(&mut store, root, Limits::default()),
+                None => ArchiveBuilder::new(&mut store),
+            };
+            builder.set_page_limit(page_limit).unwrap();
+            let present = removals
+                .iter()
+                .filter(|path| model.contains_key(*path))
+                .count();
+            assert_eq!(
+                builder.remove_files_batch(&removals).unwrap(),
+                present as u64
+            );
+            builder.set_files_batch(&puts).unwrap();
+            root = Some(builder.finish_directory().unwrap());
+            for (path, bytes) in edits {
+                match bytes {
+                    Some(bytes) => drop(model.insert(path, bytes)),
+                    None => drop(model.remove(&path)),
+                }
+            }
+            let snapshot = snapshot(&mut store, root.unwrap());
+            let archive = ArchiveReader::open(&store, snapshot, Limits::default()).unwrap();
+            archive.verify().unwrap();
+            let mut found = BTreeMap::new();
+            archive
+                .visit_entries(&mut |entry| {
+                    if entry.kind == sac::v1::resources::EntryKind::File {
+                        let bytes = archive.read_file_bounded(&entry.path, 64)?.unwrap().1;
+                        found.insert(entry.path, bytes);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert!(found == model, "seed {seed}, step {step}");
+        }
+    }
+}
+
+#[test]
+fn removals_write_each_page_once_and_leave_no_sparse_tree() {
+    let mut store = Counted::new();
+    let name = |i: usize| vec![format!("{i:06}").into_bytes()];
+    let mut root = {
+        let mut builder = ArchiveBuilder::new(&mut store);
+        for start in (0..20_000).step_by(500) {
+            let files: Vec<_> = (start..start + 500)
+                .map(|i| {
+                    (
+                        name(i),
+                        sac::v1::resources::FileContents::Inline(b"value"),
+                        metadata(),
+                    )
+                })
+                .collect();
+            builder.set_files_batch(&files).unwrap();
+        }
+        builder.finish_directory().unwrap()
+    };
+    let (mut leaves, mut branches) = (Vec::new(), 0);
+    pages(&store, root, &mut leaves, &mut branches);
+    let full = leaves.len();
+    // Keep one of 50 files, so that every leaf keeps only a few.
+    store.reset();
+    let removed: Vec<_> = (0..20_000).filter(|i| i % 50 != 0).map(name).collect();
+    for batch in removed.chunks(512) {
+        let mut builder = ArchiveBuilder::from_directory(&mut store, root, Limits::default());
+        assert_eq!(
+            builder.remove_files_batch(batch).unwrap(),
+            batch.len() as u64
+        );
+        root = builder.finish_directory().unwrap();
+    }
+    let written = store.leaves + store.branches;
+    assert!(
+        written <= 2 * full + 3 * removed.len().div_ceil(512),
+        "{written} pages for {full} leaves"
+    );
+    let (mut leaves, mut branches) = (Vec::new(), 0);
+    pages(&store, root, &mut leaves, &mut branches);
+    assert_eq!(leaves.iter().sum::<usize>(), 400);
+    assert!(leaves.len() <= 12, "{leaves:?}");
+
+    // Removing nothing writes nothing.
+    store.reset();
+    let mut builder = ArchiveBuilder::from_directory(&mut store, root, Limits::default());
+    let absent = [name(1), vec![b"no".to_vec(), b"where".to_vec()]];
+    assert_eq!(builder.remove_files_batch(&absent).unwrap(), 0);
+    assert_eq!(builder.directory_root().unwrap(), root);
+    assert_eq!(store.puts, 0);
+}
+
+#[test]
+fn removals_reject_directories_and_bad_order_without_changing_the_root() {
+    let mut store = MemoryStore::sealed();
+    let mut builder = ArchiveBuilder::new(&mut store);
+    builder
+        .add_file(&path_from_str("a/file").unwrap(), b"1")
+        .unwrap();
+    builder
+        .add_file(&path_from_str("b").unwrap(), b"2")
+        .unwrap();
+    let root = builder.directory_root().unwrap();
+    let path = |text| path_from_str(text).unwrap();
+    for bad in [
+        vec![path("a")],
+        vec![path("b"), path("a/file")],
+        vec![path("b"), path("b")],
+        vec![path("b/below")],
+        vec![vec![b"..".to_vec()]],
+    ] {
+        assert!(builder.remove_files_batch(&bad).is_err(), "{bad:?}");
+        assert_eq!(builder.directory_root().unwrap(), root);
+    }
+    // The directory stays when its last file goes.
+    assert_eq!(
+        builder
+            .remove_files_batch(&[path("a/file"), path("b")])
+            .unwrap(),
+        2
+    );
+    let snapshot = builder.finish().unwrap();
+    let archive = ArchiveReader::open(&store, snapshot, Limits::default()).unwrap();
+    let names: Vec<_> = archive
+        .list()
+        .unwrap()
+        .into_iter()
+        .map(|e| e.path)
+        .collect();
+    assert_eq!(names, [path("a")]);
+}

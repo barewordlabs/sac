@@ -3,22 +3,57 @@
 use super::*;
 use crate::v1::{ChunkAddress, LocatorPolicy, Preamble, ReadAt, Slot, Trailer, wire};
 use std::cell::RefCell;
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::fs::File;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 
+/// Fast identity hasher for 32-byte BLAKE3 [`ObjectHash`] keys (already
+/// cryptographically uniform, so SipHash adds pure overhead).
+#[derive(Default)]
+struct Blake3PrefixHasher(u64);
+impl Hasher for Blake3PrefixHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        if bytes.len() >= 8 {
+            self.0 = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        } else {
+            let mut acc = 0u64;
+            for (i, &b) in bytes.iter().enumerate() {
+                acc |= u64::from(b) << (i * 8);
+            }
+            self.0 = acc;
+        }
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+type CandidateMap = HashMap<ObjectHash, CandidateRow, BuildHasherDefault<Blake3PrefixHasher>>;
+
+/// What a salvage recovered, and on whose authority.
 #[derive(Clone, Debug)]
 pub struct SalvageReport {
+    /// The recovered snapshot in the destination.
     pub snapshot: ObjectRef,
+    /// Identity of the snapshot.
     pub snapshot_id: ObjectHash,
+    /// Bytes that were searched.
     pub scanned_bytes: u64,
+    /// Frames that could be objects.
     pub candidates: u64,
+    /// What selected the snapshot: a publication of the file, or the caller.
     pub authority: String,
+    /// The commit that selected it.
     pub selected_commit: Option<ObjectHash>,
+    /// Whether data that belongs to one live file was kept.
     pub attachments_preserved: bool,
+    /// Whether anything had to be repaired.
     pub repaired: bool,
 }
 
+/// Rebuild a snapshot from a file whose addresses are damaged. A publication in
+/// the file or `expected_snapshot` selects it. Nothing that was only found by
+/// searching ever does.
 pub fn salvage<R: ReadAt + ?Sized, D: ObjectStore + ?Sized>(
     source: &R,
     expected_snapshot: Option<ObjectHash>,
@@ -32,11 +67,15 @@ pub fn salvage<R: ReadAt + ?Sized, D: ObjectStore + ?Sized>(
         authorized_snapshot(source, &mut accounting)?
     };
     let len = source.len()?;
-    let temporary = tempfile::tempdir()?;
+    let memory_entries = (accounting.limits.max_memory_bytes / 4) / 96;
     let mut index = CandidateIndex {
         source,
-        temporary,
+        storage: RefCell::new(CandidateStorage::InMemory {
+            map: CandidateMap::default(),
+            limit: memory_entries,
+        }),
         accounting: RefCell::new(accounting),
+        scratch: RefCell::new(Vec::new()),
     };
     let mut offset = 0u64;
     let mut candidates = 0u64;
@@ -183,97 +222,262 @@ impl Accounting {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CandidateRow {
+    source: ChunkAddress,
+    /// 0 = unseen, 1 = completed, 2 = active (on DFS path)
+    state: u8,
+    dest: ChunkAddress,
+}
+
+const DISK_ROW: usize = 57; // 32 hash + 12 source + 1 state + 12 dest
+
+struct DiskCandidateTable {
+    file: File,
+    capacity: u64,
+    count: u64,
+}
+impl DiskCandidateTable {
+    fn new(capacity: u64, accounting: &mut Accounting) -> Result<Self> {
+        let capacity = capacity.max(64).next_power_of_two();
+        let bytes = capacity
+            .checked_mul(DISK_ROW as u64)
+            .ok_or(Error::Limit("salvage candidate table"))?;
+        accounting.temporary(bytes)?;
+        let file = tempfile::tempfile()?;
+        file.set_len(bytes)?;
+        Ok(Self {
+            file,
+            capacity,
+            count: 0,
+        })
+    }
+    fn slot_of(hash: &ObjectHash, mask: u64) -> u64 {
+        u64::from_le_bytes(hash.0[..8].try_into().unwrap()) & mask
+    }
+    fn read_slot(&mut self, slot: u64) -> Result<[u8; DISK_ROW]> {
+        let mut row = [0u8; DISK_ROW];
+        self.file.seek(SeekFrom::Start(slot * DISK_ROW as u64))?;
+        self.file.read_exact(&mut row)?;
+        Ok(row)
+    }
+    fn write_slot(&mut self, slot: u64, row: &[u8; DISK_ROW]) -> Result<()> {
+        self.file.seek(SeekFrom::Start(slot * DISK_ROW as u64))?;
+        self.file.write_all(row)?;
+        Ok(())
+    }
+    fn encode_row(hash: ObjectHash, entry: CandidateRow) -> [u8; DISK_ROW] {
+        let mut row = [0u8; DISK_ROW];
+        row[..32].copy_from_slice(&hash.0);
+        row[32..40].copy_from_slice(&entry.source.offset.to_le_bytes());
+        row[40..44].copy_from_slice(&entry.source.length.to_le_bytes());
+        row[44] = entry.state;
+        row[45..53].copy_from_slice(&entry.dest.offset.to_le_bytes());
+        row[53..57].copy_from_slice(&entry.dest.length.to_le_bytes());
+        row
+    }
+    fn decode_row(row: &[u8; DISK_ROW]) -> Option<(ObjectHash, CandidateRow)> {
+        let length = u32::from_le_bytes(row[40..44].try_into().unwrap());
+        if length == 0 {
+            return None;
+        }
+        Some((
+            ObjectHash(row[..32].try_into().unwrap()),
+            CandidateRow {
+                source: ChunkAddress {
+                    offset: u64::from_le_bytes(row[32..40].try_into().unwrap()),
+                    length,
+                },
+                state: row[44],
+                dest: ChunkAddress {
+                    offset: u64::from_le_bytes(row[45..53].try_into().unwrap()),
+                    length: u32::from_le_bytes(row[53..57].try_into().unwrap()),
+                },
+            },
+        ))
+    }
+    fn grow(&mut self, accounting: &mut Accounting) -> Result<()> {
+        let new_cap = self
+            .capacity
+            .checked_mul(2)
+            .ok_or(Error::Limit("salvage candidate table"))?;
+        let mut next = Self::new(new_cap, accounting)?;
+        self.file.seek(SeekFrom::Start(0))?;
+        let mut reader = BufReader::with_capacity(64 * 1024, &mut self.file);
+        let mut raw = [0u8; DISK_ROW];
+        for _ in 0..self.capacity {
+            reader.read_exact(&mut raw)?;
+            if let Some((hash, entry)) = Self::decode_row(&raw) {
+                next.insert_row(hash, entry, accounting)?;
+            }
+        }
+        *self = next;
+        Ok(())
+    }
+    fn find_slot(&mut self, hash: ObjectHash) -> Result<Option<(u64, CandidateRow)>> {
+        let mask = self.capacity - 1;
+        let mut slot = Self::slot_of(&hash, mask);
+        for _ in 0..self.capacity {
+            let raw = self.read_slot(slot)?;
+            match Self::decode_row(&raw) {
+                None => return Ok(None),
+                Some((k, entry)) if k == hash => return Ok(Some((slot, entry))),
+                Some(_) => slot = (slot + 1) & mask,
+            }
+        }
+        Ok(None)
+    }
+    fn insert_row(
+        &mut self,
+        hash: ObjectHash,
+        entry: CandidateRow,
+        accounting: &mut Accounting,
+    ) -> Result<()> {
+        if self.count * 2 >= self.capacity {
+            self.grow(accounting)?;
+        }
+        let mask = self.capacity - 1;
+        let mut slot = Self::slot_of(&hash, mask);
+        for _ in 0..self.capacity {
+            let raw = self.read_slot(slot)?;
+            match Self::decode_row(&raw) {
+                None => {
+                    self.write_slot(slot, &Self::encode_row(hash, entry))?;
+                    self.count += 1;
+                    return Ok(());
+                }
+                Some((k, _)) if k == hash => return Ok(()),
+                Some(_) => slot = (slot + 1) & mask,
+            }
+        }
+        Err(Error::Limit("salvage candidate table"))
+    }
+    fn update_row(
+        &mut self,
+        hash: ObjectHash,
+        update: impl FnOnce(&mut CandidateRow),
+    ) -> Result<()> {
+        let Some((slot, mut entry)) = self.find_slot(hash)? else {
+            return Err(Error::Missing);
+        };
+        update(&mut entry);
+        self.write_slot(slot, &Self::encode_row(hash, entry))
+    }
+}
+
+enum CandidateStorage {
+    InMemory { map: CandidateMap, limit: usize },
+    Disk(DiskCandidateTable),
+}
+
 struct CandidateIndex<'a, R: ReadAt + ?Sized> {
     source: &'a R,
-    temporary: tempfile::TempDir,
+    storage: RefCell<CandidateStorage>,
     accounting: RefCell<Accounting>,
+    scratch: RefCell<Vec<u8>>,
 }
 impl<R: ReadAt + ?Sized> CandidateIndex<'_, R> {
-    fn path(&self, hash: ObjectHash) -> PathBuf {
-        let hex = hex::encode(hash.0);
-        self.temporary.path().join(&hex[..2]).join(&hex[2..])
-    }
     fn insert(&mut self, reference: ObjectRef) -> Result<()> {
-        let path = self.path(reference.hash);
-        if path.exists() {
-            return Ok(());
-        }
-        // Reserve disk blocks before creating either the bucket or row.
-        self.accounting.borrow_mut().temporary(8192)?;
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        match OpenOptions::new().write(true).create_new(true).open(path) {
-            Ok(mut file) => {
-                file.write_all(&reference.address.offset.to_le_bytes())?;
-                file.write_all(&reference.address.length.to_le_bytes())?;
-                file.write_all(&[0; 13])?;
-                Ok(())
+        let row = CandidateRow {
+            source: reference.address,
+            state: 0,
+            dest: ChunkAddress {
+                offset: 0,
+                length: 0,
+            },
+        };
+        let mut storage = self.storage.borrow_mut();
+        let need_spill = match &mut *storage {
+            CandidateStorage::InMemory { map, limit } => {
+                if map.contains_key(&reference.hash) {
+                    return Ok(());
+                }
+                if map.len() < *limit {
+                    map.insert(reference.hash, row);
+                    return Ok(());
+                }
+                true
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-            Err(e) => Err(e.into()),
+            CandidateStorage::Disk(disk) => {
+                return disk.insert_row(reference.hash, row, &mut self.accounting.borrow_mut());
+            }
+        };
+        if need_spill {
+            let mut accounting = self.accounting.borrow_mut();
+            let old = match std::mem::replace(
+                &mut *storage,
+                CandidateStorage::InMemory {
+                    map: CandidateMap::default(),
+                    limit: 0,
+                },
+            ) {
+                CandidateStorage::InMemory { map, .. } => map,
+                CandidateStorage::Disk(_) => unreachable!(),
+            };
+            let mut disk =
+                DiskCandidateTable::new(((old.len() as u64 + 1) * 2).max(64), &mut accounting)?;
+            for (k, v) in old {
+                disk.insert_row(k, v, &mut accounting)?;
+            }
+            disk.insert_row(reference.hash, row, &mut accounting)?;
+            *storage = CandidateStorage::Disk(disk);
+        }
+        Ok(())
+    }
+    fn get_row(&self, hash: ObjectHash) -> Result<CandidateRow> {
+        let mut storage = self.storage.borrow_mut();
+        match &mut *storage {
+            CandidateStorage::InMemory { map, .. } => map.get(&hash).copied().ok_or(Error::Missing),
+            CandidateStorage::Disk(disk) => disk
+                .find_slot(hash)?
+                .map(|(_, row)| row)
+                .ok_or(Error::Missing),
         }
     }
     fn source_ref(&self, hash: ObjectHash) -> Result<ObjectRef> {
-        let mut file = File::open(self.path(hash)).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                Error::Missing
-            } else {
-                e.into()
-            }
-        })?;
-        let mut row = [0; 12];
-        file.read_exact(&mut row)?;
+        let row = self.get_row(hash)?;
         Ok(ObjectRef {
             hash,
-            address: ChunkAddress {
-                offset: u64::from_le_bytes(row[..8].try_into().unwrap()),
-                length: u32::from_le_bytes(row[8..].try_into().unwrap()),
-            },
+            address: row.source,
         })
     }
     fn destination_ref(&self, hash: ObjectHash) -> Result<Option<ObjectRef>> {
-        let mut file = File::open(self.path(hash)).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                Error::Missing
-            } else {
-                e.into()
-            }
-        })?;
-        file.seek(SeekFrom::Start(12))?;
-        let mut row = [0; 13];
-        file.read_exact(&mut row)?;
-        if row[0] != 1 {
+        let row = self.get_row(hash)?;
+        if row.state != 1 {
             return Ok(None);
         }
         Ok(Some(ObjectRef {
             hash,
-            address: ChunkAddress {
-                offset: u64::from_le_bytes(row[1..9].try_into().unwrap()),
-                length: u32::from_le_bytes(row[9..].try_into().unwrap()),
-            },
+            address: row.dest,
         }))
     }
     fn active(&self, hash: ObjectHash) -> Result<bool> {
-        let mut file = File::open(self.path(hash))?;
-        file.seek(SeekFrom::Start(12))?;
-        let mut status = [0];
-        file.read_exact(&mut status)?;
-        Ok(status[0] == 2)
+        Ok(self.get_row(hash)?.state == 2)
     }
     fn mark_active(&self, hash: ObjectHash) -> Result<()> {
-        let mut file = OpenOptions::new().write(true).open(self.path(hash))?;
-        file.seek(SeekFrom::Start(12))?;
-        file.write_all(&[2])?;
-        Ok(())
+        let mut storage = self.storage.borrow_mut();
+        match &mut *storage {
+            CandidateStorage::InMemory { map, .. } => {
+                map.get_mut(&hash).ok_or(Error::Missing)?.state = 2;
+                Ok(())
+            }
+            CandidateStorage::Disk(disk) => disk.update_row(hash, |row| row.state = 2),
+        }
     }
     fn completed(&self, reference: ObjectRef) -> Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .open(self.path(reference.hash))?;
-        file.seek(SeekFrom::Start(12))?;
-        file.write_all(&[1])?;
-        file.write_all(&reference.address.offset.to_le_bytes())?;
-        file.write_all(&reference.address.length.to_le_bytes())?;
-        Ok(())
+        let mut storage = self.storage.borrow_mut();
+        match &mut *storage {
+            CandidateStorage::InMemory { map, .. } => {
+                let row = map.get_mut(&reference.hash).ok_or(Error::Missing)?;
+                row.state = 1;
+                row.dest = reference.address;
+                Ok(())
+            }
+            CandidateStorage::Disk(disk) => disk.update_row(reference.hash, |row| {
+                row.state = 1;
+                row.dest = reference.address;
+            }),
+        }
     }
     fn read_candidate(&self, reference: ObjectRef) -> Result<CanonicalObject> {
         let length = reference.address.length as usize;
@@ -281,7 +485,8 @@ impl<R: ReadAt + ?Sized> CandidateIndex<'_, R> {
             .borrow()
             .memory(1024 * 1024 + 3 * crate::v1::MAX_CHUNK_SIZE)?;
         self.accounting.borrow_mut().read(length as u64)?;
-        let mut bytes = vec![0; length];
+        let mut bytes = self.scratch.borrow_mut();
+        bytes.resize(length, 0);
         self.source
             .read_exact_at(reference.address.offset, &mut bytes)?;
         let decoded = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as u64;
@@ -368,6 +573,16 @@ fn rebuild<R: ReadAt + ?Sized, D: ObjectStore + ?Sized>(
                 return Err(corrupt("salvage cyclic dependencies"));
             }
             let object = index.read_candidate(index.source_ref(hash)?)?;
+            if object.children.is_empty() {
+                // Leaf objects (95%+ of chunks) have no dependencies: write and
+                // complete immediately without a redundant second decode pass.
+                let reference = destination.put(object.kind, object.version, &object.bytes, &[])?;
+                if reference.hash != hash {
+                    return Err(corrupt("salvage changed canonical object"));
+                }
+                index.completed(reference)?;
+                continue;
+            }
             index.mark_active(hash)?;
             stack.push(index, hash, true)?;
             for child in object.children.iter().rev() {
@@ -421,7 +636,9 @@ fn authorized_snapshot<R: ReadAt + ?Sized>(
             budget.read(3968)?;
             let mut padding = [0; 3968];
             source.read_exact_at(128, &mut padding)?;
-            if padding.iter().any(|b| *b != 0) {
+            // A note of interrupted maintenance is no obstacle: salvage looks at
+            // each object that is there.
+            if !padding.starts_with(&wire::MAINTENANCE_MAGIC) && padding.iter().any(|b| *b != 0) {
                 return Err(corrupt("live bootstrap padding"));
             }
             budget.read(8192)?;
@@ -484,4 +701,96 @@ fn authorized_snapshot<R: ReadAt + ?Sized>(
         .into(),
         Some(trailer.commit.hash),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v1::{MemoryStore, PositionalStore};
+
+    #[test]
+    fn candidate_index_spills_to_disk_grows_and_rebuilds_archive() {
+        let mut source_store = MemoryStore::sealed();
+        // > INLINE_LIMIT (48 KiB) with 1 KiB chunks produces 80+ distinct chunk
+        // objects, exercising both InMemory->Disk spill and DiskCandidateTable::grow().
+        let mut payload = vec![0u8; 80 * 1024];
+        for (pos, b) in payload.iter_mut().enumerate() {
+            *b = ((pos / 256 * 37 + pos * 13 + (pos >> 10) * 7) & 0xff) as u8;
+        }
+        {
+            let mut builder = ArchiveBuilder::new(&mut source_store);
+            builder.set_chunk_size(1024).unwrap();
+            builder
+                .add_file(&path_from_str("dir/big.bin").unwrap(), &payload)
+                .unwrap();
+            let snap = builder.finish().unwrap();
+            source_store.publish(snap).unwrap();
+        }
+        let bytes = source_store.as_bytes().to_vec();
+        let expected = PositionalStore::open(bytes.clone())
+            .unwrap()
+            .reader()
+            .snapshot()
+            .unwrap()
+            .hash;
+
+        // Force spill to DiskCandidateTable after just 2 entries so both
+        // spill and DiskCandidateTable::grow() execute over 80+ objects.
+        let limits = Limits::default();
+        let mut index = CandidateIndex {
+            source: &bytes,
+            storage: RefCell::new(CandidateStorage::InMemory {
+                map: CandidateMap::default(),
+                limit: 2,
+            }),
+            accounting: RefCell::new(Accounting::new(limits.clone())),
+            scratch: RefCell::new(Vec::new()),
+        };
+        let len = bytes.len() as u64;
+        let mut offset = 0u64;
+        while offset + wire::FRAME as u64 <= len {
+            let header = &bytes[offset as usize..offset as usize + wire::FRAME];
+            if header.starts_with(b"SO1\0")
+                && let Ok(span) = wire::frame_span(header)
+                && offset + span as u64 <= len
+            {
+                let r = ObjectRef {
+                    hash: ObjectHash(header[16..48].try_into().unwrap()),
+                    address: ChunkAddress {
+                        offset,
+                        length: span as u32,
+                    },
+                };
+                if index.read_candidate(r).is_ok() {
+                    index.insert(r).unwrap();
+                }
+            }
+            offset += 8;
+        }
+        match &*index.storage.borrow() {
+            CandidateStorage::Disk(d) => {
+                assert!(
+                    d.capacity >= 128 && d.count >= 35,
+                    "expected disk spill and table growth, got capacity={} count={}",
+                    d.capacity,
+                    d.count
+                );
+            }
+            CandidateStorage::InMemory { map, .. } => {
+                panic!(
+                    "expected disk spill, stayed InMemory with len={}",
+                    map.len()
+                );
+            }
+        }
+        let mut destination = MemoryStore::sealed();
+        let rebuilt = rebuild(&index, &mut destination, expected).unwrap();
+        assert_eq!(rebuilt.hash, expected);
+        let reader = ArchiveReader::open(&destination, rebuilt, limits).unwrap();
+        reader.verify().unwrap();
+        let recovered = reader
+            .read_range(&path_from_str("dir/big.bin").unwrap(), 0, payload.len())
+            .unwrap();
+        assert_eq!(recovered, payload);
+    }
 }

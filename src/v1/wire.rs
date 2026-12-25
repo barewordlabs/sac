@@ -3,30 +3,45 @@ use super::*;
 #[cfg(not(feature = "compression"))]
 use std::io::Read;
 
+/// Bytes of the preamble that every file begins with.
 pub const PREAMBLE_SIZE: usize = 128;
+/// Follows the preamble of a live file while its data is being changed in place.
+pub(super) const MAINTENANCE_MAGIC: [u8; 8] = *b"SAC1WORK";
+/// Bytes of the trailer that every publication ends with.
 pub const TRAILER_SIZE: usize = 160;
+/// Bytes of the header that every object begins with.
 pub const FRAME: usize = 56;
+/// Longest distance between a commit or snapshot and its trailer.
 pub const CONTROL_SIZE: u64 = 65536;
+/// The first bytes of every file.
 pub const MAGIC: [u8; 4] = *b"SAC1";
 
+/// What can happen to a file after its publication.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocatorPolicy {
+    /// Nothing. The file has one publication and never changes.
     Sealed,
+    /// Writers append publications.
     Live,
 }
 
+/// The first bytes of a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Preamble {
+    /// Whether the file is sealed or live.
     pub policy: LocatorPolicy,
+    /// Random bytes that distinguish a live file. Zero in a sealed archive.
     pub incarnation: [u8; 16],
 }
 impl Preamble {
+    /// The preamble of every sealed archive.
     pub fn sealed() -> Self {
         Self {
             policy: LocatorPolicy::Sealed,
             incarnation: [0; 16],
         }
     }
+    /// The preamble of a live file. The incarnation must not be zero.
     pub fn live(incarnation: [u8; 16]) -> Result<Self> {
         if incarnation == [0; 16] {
             return Err(corrupt("zero live incarnation"));
@@ -36,12 +51,14 @@ impl Preamble {
             incarnation,
         })
     }
+    /// Offset of the first object.
     pub fn first_record_offset(self) -> u64 {
         match self.policy {
             LocatorPolicy::Sealed => 128,
             LocatorPolicy::Live => BOOTSTRAP_SIZE as u64,
         }
     }
+    /// The stored form.
     pub fn encode(self) -> [u8; PREAMBLE_SIZE] {
         let mut bytes = [0; PREAMBLE_SIZE];
         bytes[..4].copy_from_slice(&MAGIC);
@@ -51,9 +68,11 @@ impl Preamble {
         bytes[96..].copy_from_slice(&digest.0);
         bytes
     }
+    /// Identity of the preamble, which slots and trailers repeat.
     pub fn digest(self) -> ObjectHash {
         ObjectHash(self.encode()[96..].try_into().unwrap())
     }
+    /// Read and check the stored form.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != PREAMBLE_SIZE {
             return Err(corrupt("preamble length"));
@@ -82,14 +101,20 @@ impl Preamble {
     }
 }
 
+/// Ends a publication and names its commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Trailer {
+    /// Identity of the file's preamble.
     pub preamble_digest: ObjectHash,
+    /// Number of the publication, starting at 1.
     pub generation: u64,
+    /// Offset after this trailer.
     pub committed_end: u64,
+    /// The commit.
     pub commit: ObjectRef,
 }
 impl Trailer {
+    /// The stored form.
     pub fn encode(self) -> [u8; TRAILER_SIZE] {
         let mut bytes = [0; TRAILER_SIZE];
         bytes[..8].copy_from_slice(b"SAC1END\0");
@@ -103,9 +128,11 @@ impl Trailer {
         bytes[128..].copy_from_slice(&digest.0);
         bytes
     }
+    /// Identity of the trailer, which a slot repeats.
     pub fn digest(self) -> ObjectHash {
         ObjectHash(self.encode()[128..].try_into().unwrap())
     }
+    /// Read and check the trailer at `offset` of a file with `file_len` bytes.
     pub fn decode(bytes: &[u8], preamble: &Preamble, offset: u64, file_len: u64) -> Result<Self> {
         if bytes.len() != TRAILER_SIZE || &bytes[..8] != b"SAC1END\0" {
             return Err(corrupt("trailer framing"));
@@ -146,14 +173,21 @@ impl Trailer {
     }
 }
 
+/// Names the newest publication of a live file. A file has two slots, which are
+/// written in turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Slot {
+    /// Identity of the file's preamble.
     pub preamble_digest: ObjectHash,
+    /// Number of the publication.
     pub generation: u64,
+    /// Offset of its trailer.
     pub trailer_offset: u64,
+    /// Identity of its trailer.
     pub trailer_digest: ObjectHash,
 }
 impl Slot {
+    /// The stored form, one page.
     pub fn encode(self) -> [u8; PAGE_SIZE] {
         let mut bytes = [0; PAGE_SIZE];
         bytes[..8].copy_from_slice(b"SAC1SLOT");
@@ -165,6 +199,8 @@ impl Slot {
         bytes[4064..].copy_from_slice(&digest.0);
         bytes
     }
+    /// Read and check the slot at `index`. `None` is a slot that was never
+    /// used.
     pub fn decode(bytes: &[u8], preamble: &Preamble, index: usize) -> Result<Option<Self>> {
         if bytes.len() != PAGE_SIZE {
             return Err(corrupt("slot length"));
@@ -195,6 +231,8 @@ impl Slot {
     }
 }
 
+/// The first offset where the commit and snapshot of a publication that ends at
+/// `end` can be.
 pub fn control_start(first: u64, end: u64) -> Result<u64> {
     let data = end
         .checked_sub(first)
@@ -202,6 +240,8 @@ pub fn control_start(first: u64, end: u64) -> Result<u64> {
         .ok_or_else(|| corrupt("short committed extent"))?;
     Ok(end - data.min(CONTROL_SIZE))
 }
+/// Check that a frame lies between `first` and `end`, aligned and with a
+/// permitted length.
 pub fn validate_address(address: ChunkAddress, first: u64, end: u64) -> Result<()> {
     if address.offset < first
         || !address.offset.is_multiple_of(8)
@@ -217,9 +257,11 @@ pub fn validate_address(address: ChunkAddress, first: u64, end: u64) -> Result<(
     }
     Ok(())
 }
+/// A little-endian 32-bit integer at `at`. Panics if it is not there.
 pub fn le32(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
 }
+/// A little-endian 64-bit integer at `at`. Panics if it is not there.
 pub fn le64(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
 }
@@ -292,6 +334,7 @@ fn table_checksum_agrees_with_the_bitwise_definition() {
     }
 }
 
+/// Total length of a frame with its padding, from its header.
 pub fn frame_span(header: &[u8]) -> Result<usize> {
     if header.len() < FRAME || header[..4] != *b"SO1\0" {
         return Err(corrupt("frame header"));
@@ -509,6 +552,59 @@ mod page_hash_tests {
             }
         }
     }
+
+    #[test]
+    fn rewritten_non_core_pages_match_canonical_hash_across_raw_and_compressed_levels() {
+        let mut encoder = FrameEncoder::default();
+        let children: Vec<ObjectRef> = (0..200u64)
+            .map(|i| ObjectRef {
+                hash: ObjectHash::digest(&i.to_le_bytes()),
+                address: ChunkAddress {
+                    offset: 128 + i * 64,
+                    length: 64,
+                },
+            })
+            .collect();
+        let mut body = vec![0x3Cu8; 24 * 1024];
+        for step in 0..16u64 {
+            let mut ch = children.clone();
+            let idx = (step as usize * 13) % ch.len();
+            ch[idx].hash = ObjectHash::digest(&(1000 + step).to_le_bytes());
+            body[..8].copy_from_slice(&step.to_le_bytes());
+            let tail = body.len() - 1;
+            body[tail] = step as u8;
+            let object = CanonicalObject {
+                kind: 10,
+                version: 4,
+                bytes: body.clone(),
+                children: ch,
+            };
+            let expected = object.hash();
+            for level in [0, 1, -3] {
+                let hash = encoder.prepare_hash_rewritten(
+                    object.kind,
+                    object.version,
+                    &object.bytes,
+                    &object.children,
+                    level,
+                    true,
+                );
+                assert_eq!(hash, expected, "step={step} level={level}");
+                let frame = encoder.encode_hashed(&object, level, hash).unwrap();
+                let reference = ObjectRef {
+                    hash,
+                    address: ChunkAddress {
+                        offset: 65536,
+                        length: frame.len() as u32,
+                    },
+                };
+                assert_eq!(
+                    decode_frame(reference, frame, 128, 65536 + frame.len() as u64).unwrap(),
+                    object
+                );
+            }
+        }
+    }
 }
 // Cloning a store clones content, never codec state or scratch reservations.
 impl Clone for FrameEncoder {
@@ -517,6 +613,7 @@ impl Clone for FrameEncoder {
     }
 }
 impl FrameEncoder {
+    /// Encode an object into this encoder's buffer, at a Zstandard level.
     pub fn encode(&mut self, object: &CanonicalObject, level: i32) -> Result<&[u8]> {
         let hash = self.prepare_hash(
             object.kind,
@@ -528,8 +625,9 @@ impl FrameEncoder {
         self.encode_hashed(object, level, hash)
     }
     /// Assemble canonical bytes once for identity and compression. Directory
-    /// pages also use this buffer for exact subtree reuse with raw frames;
-    /// other raw frames retain bounded stack hashing.
+    /// pages and checked persistent-tree rewrites also use this buffer for
+    /// exact BLAKE3 subtree reuse with raw frames; other raw frames retain
+    /// bounded stack hashing.
     pub(crate) fn prepare_hash(
         &mut self,
         kind: u16,
@@ -538,12 +636,24 @@ impl FrameEncoder {
         children: &[ObjectRef],
         level: i32,
     ) -> ObjectHash {
+        self.prepare_hash_rewritten(kind, version, bytes, children, level, false)
+    }
+    pub(crate) fn prepare_hash_rewritten(
+        &mut self,
+        kind: u16,
+        version: u16,
+        bytes: &[u8],
+        children: &[ObjectRef],
+        level: i32,
+        rewritten: bool,
+    ) -> ObjectHash {
         #[cfg(feature = "compression")]
         {
             self.canonical_hash = None;
-            if !matches!(kind, 1 | 2) && (level != 0 || kind == 3) {
+            let use_page_hash = kind == 3 || rewritten;
+            if !matches!(kind, 1 | 2) && (level != 0 || use_page_hash) {
                 self.prepare_canonical(kind, version, bytes, children);
-                let hash = if kind == 3 {
+                let hash = if use_page_hash {
                     self.page_hash.hash(&self.canonical)
                 } else {
                     ObjectHash::digest(&self.canonical)
@@ -552,7 +662,7 @@ impl FrameEncoder {
                 return hash;
             }
         }
-        let _ = level;
+        let _ = (level, rewritten);
         CanonicalObject::hash_parts(kind, version, bytes, children)
     }
     #[cfg(feature = "compression")]
@@ -563,6 +673,7 @@ impl FrameEncoder {
         self.canonical.extend_from_slice(super::OBJECT_HASH_DOMAIN);
         CanonicalObject::write_parts(kind, version, bytes, children, &mut self.canonical);
     }
+    /// Memory that the buffers hold.
     pub fn buffer_capacity(&self) -> usize {
         let bytes = self.frame.capacity();
         #[cfg(feature = "compression")]
@@ -819,6 +930,7 @@ impl FrameEncoder {
         Ok(&self.frame)
     }
 }
+/// Encode an object as a frame, at a Zstandard level. Zero stores it raw.
 pub fn encode_frame(object: &CanonicalObject, level: i32) -> Result<Vec<u8>> {
     let mut encoder = FrameEncoder::default();
     encoder.encode(object, level)?;
@@ -902,6 +1014,8 @@ fn zstd_bounds(payload: &[u8], decoded: usize) -> Result<()> {
     Ok(())
 }
 
+/// Check a frame against its reference and decode it. Children must lie between
+/// `first` and the frame.
 pub fn decode_frame(
     reference: ObjectRef,
     bytes: &[u8],
@@ -1078,8 +1192,11 @@ pub(super) fn stored_byte_body(reference: ObjectRef, frame: &[u8]) -> Result<Opt
 /// Authenticated view retaining canonical and physical backing separately.
 /// Child access assembles one reference by value; no child vector is allocated.
 pub struct FrameView<'a> {
+    /// What the object is.
     pub kind: u16,
+    /// Version of the kind's schema.
     pub version: u16,
+    /// The body.
     pub body: &'a [u8],
     canonical: &'a [u8],
     locators: &'a [u8],
@@ -1089,9 +1206,11 @@ impl FrameView<'_> {
     pub(crate) fn canonical_len(&self) -> usize {
         self.canonical.len()
     }
+    /// Number of children.
     pub fn child_count(&self) -> usize {
         self.count
     }
+    /// One child.
     pub fn child(&self, index: usize) -> Option<ObjectRef> {
         if index >= self.count {
             return None;
@@ -1108,6 +1227,7 @@ impl FrameView<'_> {
             },
         })
     }
+    /// Copy the object.
     pub fn to_owned(&self) -> CanonicalObject {
         CanonicalObject {
             kind: self.kind,
@@ -1133,12 +1253,14 @@ impl FrameDecoder {
         }
     }
 
+    /// Memory that the buffers hold between calls.
     pub fn retained_bytes(&self) -> usize {
         let bytes = self.decoded.capacity();
         #[cfg(feature = "compression")]
         let bytes = bytes + self.decompressor.as_ref().map_or(0, |d| d.sizeof());
         bytes
     }
+    /// Like [`Self::decode`], with an object of its own.
     pub fn decode_owned(
         &mut self,
         reference: ObjectRef,
@@ -1174,9 +1296,12 @@ impl FrameDecoder {
         })
     }
 
+    /// Memory that the buffers hold.
     pub fn buffer_capacity(&self) -> usize {
         self.decoded.capacity()
     }
+    /// Check a frame against its reference and decode it into this decoder's
+    /// buffers.
     pub fn decode<'a>(
         &'a mut self,
         reference: ObjectRef,

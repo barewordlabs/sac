@@ -7,13 +7,14 @@ use std::iter::Peekable;
 mod dense;
 pub use dense::build_dense;
 
-use super::profiles::SnapshotProfiles;
+use super::profiles::{ProfileRoot, ProfileValidator, SnapshotProfiles};
 use super::resources::{Budget, Limits, Profile};
 use super::wire::{FRAME, FrameDecoder, FrameView};
 use super::{
     Error, ObjectRef, ObjectStore, PositionalStore, ReadAt, Reader, Result, cbor, corrupt,
 };
 
+/// Identifier of the profile.
 pub const ID: &str = "sac.indexed_table.v1";
 const VERSION: u32 = 1;
 const LEAF_BITS: u32 = 3;
@@ -176,6 +177,8 @@ enum Layout {
 }
 
 impl<'a, S: ReadAt> IndexedTable<'a, S> {
+    /// Open the table that a snapshot declares, or return `None` if it declares
+    /// none.
     pub fn open(store: &'a PositionalStore<S>, limits: &Limits) -> Result<Option<Self>> {
         let snapshot = store.reader().snapshot().ok_or(Error::Missing)?;
         let profiles = SnapshotProfiles::discover(store, snapshot, limits)?;
@@ -228,6 +231,44 @@ impl<'a, S: ReadAt> IndexedTable<'a, S> {
             return Err(corrupt("indexed table lookup keys must not decrease"));
         }
         self.traverse(Selection::Keys(keys), limits, visit)
+    }
+
+    /// Return the authenticated bytes of one key, or `None` if absent.
+    pub fn get(&self, key: u32, limits: &Limits) -> Result<Option<Vec<u8>>> {
+        let mut found = None;
+        self.visit(&[key], limits, |_, value| {
+            found = value.map(<[u8]>::to_vec);
+            Ok(())
+        })?;
+        Ok(found)
+    }
+
+    /// Visit every present `(key, value)` within `range` in ascending key order.
+    /// Out-of-range branches, shards, and blocks are pruned without reading them.
+    pub fn visit_range(
+        &self,
+        range: std::ops::RangeInclusive<u32>,
+        limits: &Limits,
+        mut visit: impl FnMut(u32, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let (start, end) = (*range.start(), *range.end());
+        if start > end {
+            return Ok(());
+        }
+        self.traverse(
+            Selection::Range {
+                base: 0,
+                start,
+                end,
+            },
+            limits,
+            |key, value| {
+                visit(
+                    key,
+                    value.expect("range traversal visits only present values"),
+                )
+            },
+        )
     }
 
     /// Authenticate all rows once and keep a compact, independent copy.
@@ -373,6 +414,7 @@ impl Children<'_> {
 enum Selection<'a> {
     Keys(&'a [u32]),
     All(u32),
+    Range { base: u32, start: u32, end: u32 },
 }
 
 fn set_bits(mut bits: u32) -> impl Iterator<Item = u32> {
@@ -389,12 +431,43 @@ fn set_bits(mut bits: u32) -> impl Iterator<Item = u32> {
 impl<'a> Selection<'a> {
     fn children(self, level: usize, bits: u32) -> impl Iterator<Item = (u32, Self)> {
         let shift = SHIFTS[level];
-        let mut present = set_bits(bits);
+        let child_span = 1u64 << shift;
+        let masked_bits = match self {
+            Selection::Range { base, start, end } => {
+                let mut filtered = 0u32;
+                let mut rem = bits;
+                while rem != 0 {
+                    let slot = rem.trailing_zeros();
+                    let bit = 1u32 << slot;
+                    rem &= !bit;
+                    let child_lo = u64::from(base | (slot << shift));
+                    let child_hi = child_lo + child_span - 1;
+                    if child_hi >= u64::from(start) && child_lo <= u64::from(end) {
+                        filtered |= bit;
+                    }
+                }
+                filtered
+            }
+            _ => bits,
+        };
+        let mut present = set_bits(masked_bits);
         let mut next = self;
         std::iter::from_fn(move || match &mut next {
             Selection::All(base) => {
                 let bit = present.next()?;
                 Some((bit, Selection::All(*base | (bit.trailing_zeros() << shift))))
+            }
+            Selection::Range { base, start, end } => {
+                let bit = present.next()?;
+                let child_base = *base | (bit.trailing_zeros() << shift);
+                Some((
+                    bit,
+                    Selection::Range {
+                        base: child_base,
+                        start: *start,
+                        end: *end,
+                    },
+                ))
             }
             Selection::Keys(keys) => {
                 let prefix = *keys.first()? >> shift;
@@ -490,24 +563,8 @@ impl<S: ReadAt, F: FnMut(u32, Option<&[u8]>) -> Result<()>> Lookup<'_, S, F> {
     }
 
     fn leaf(&mut self, body: &[u8], selection: Selection<'_>) -> Result<()> {
+        let (bits, offsets, data) = validate_leaf_body(body)?;
         let start = 1 + LEAF_WIDTH * 4;
-        if body.len() < start || body[0] == 0 {
-            return Err(corrupt("indexed table leaf header"));
-        }
-        let (header, data) = body.split_at(start);
-        let bits = header[0];
-        let offsets = header[1..].as_chunks::<4>().0;
-        let mut prior = start;
-        for (index, &offset) in offsets.iter().enumerate() {
-            let end = u32::from_le_bytes(offset) as usize;
-            if end < prior || end > body.len() || (bits & (1 << index) == 0 && end != prior) {
-                return Err(corrupt("indexed table leaf offset"));
-            }
-            prior = end;
-        }
-        if prior != body.len() {
-            return Err(corrupt("indexed table leaf trailing bytes"));
-        }
         let mut emit = |key: u32| {
             let slot = key as usize & (LEAF_WIDTH - 1);
             let value = if bits & (1 << slot) == 0 {
@@ -526,6 +583,14 @@ impl<S: ReadAt, F: FnMut(u32, Option<&[u8]>) -> Result<()>> Lookup<'_, S, F> {
             Selection::All(base) => {
                 set_bits(bits.into()).try_for_each(|bit| emit(base | bit.trailing_zeros()))
             }
+            Selection::Range { base, start, end } => set_bits(bits.into()).try_for_each(|bit| {
+                let key = base | bit.trailing_zeros();
+                if (start..=end).contains(&key) {
+                    emit(key)
+                } else {
+                    Ok(())
+                }
+            }),
         }
     }
 
@@ -533,6 +598,337 @@ impl<S: ReadAt, F: FnMut(u32, Option<&[u8]>) -> Result<()>> Lookup<'_, S, F> {
         self.budget
             .entry(value.map_or(0, |value| value.len() as u64))?;
         (self.visit)(key, value)
+    }
+}
+
+type LeafParts<'a> = (u8, &'a [[u8; 4]], &'a [u8]);
+
+fn validate_leaf_body(body: &[u8]) -> Result<LeafParts<'_>> {
+    let start = 1 + LEAF_WIDTH * 4;
+    if body.len() < start || body[0] == 0 {
+        return Err(corrupt("indexed table leaf header"));
+    }
+    let (header, data) = body.split_at(start);
+    let bits = header[0];
+    let offsets = header[1..].as_chunks::<4>().0;
+    let mut prior = start;
+    for (index, &offset) in offsets.iter().enumerate() {
+        let end = u32::from_le_bytes(offset) as usize;
+        if end < prior || end > body.len() || (bits & (1 << index) == 0 && end != prior) {
+            return Err(corrupt("indexed table leaf offset"));
+        }
+        prior = end;
+    }
+    if prior != body.len() {
+        return Err(corrupt("indexed table leaf trailing bytes"));
+    }
+    Ok((bits, offsets, data))
+}
+
+fn traverse_radix_store<S: ObjectStore + ?Sized>(
+    store: &S,
+    level: usize,
+    bits: u32,
+    selection: Selection<'_>,
+    children: &[ObjectRef],
+    budget: &mut Budget,
+    visit: &mut impl FnMut(u32, Option<&[u8]>) -> Result<()>,
+) -> Result<()> {
+    for (bit, selected) in selection.children(level, bits) {
+        if bits & bit == 0 {
+            let Selection::Keys(selected) = selected else {
+                unreachable!()
+            };
+            for &key in selected {
+                budget.entry(0)?;
+                visit(key, None)?;
+            }
+            continue;
+        }
+        let child = children[(bits & (bit - 1)).count_ones() as usize];
+        budget.edge()?;
+        let object = budget.get(store, child)?;
+        if level == 0 {
+            if (object.kind, object.version, object.children.len()) != (7, 1, 0) {
+                return Err(corrupt("indexed table leaf kind"));
+            }
+            if object.bytes.len() + 8 > MAX_LEAF {
+                return Err(Error::Limit("indexed table leaf bytes"));
+            }
+            let (leaf_bits, offsets, data) = validate_leaf_body(&object.bytes)?;
+            let start = 1 + LEAF_WIDTH * 4;
+            let mut emit = |key: u32| {
+                let slot = key as usize & (LEAF_WIDTH - 1);
+                let value = if leaf_bits & (1 << slot) == 0 {
+                    None
+                } else {
+                    let begin = slot
+                        .checked_sub(1)
+                        .map_or(start, |prev| u32::from_le_bytes(offsets[prev]) as usize);
+                    let end = u32::from_le_bytes(offsets[slot]) as usize;
+                    Some(&data[begin - start..end - start])
+                };
+                budget.entry(value.map_or(0, |v| v.len() as u64))?;
+                visit(key, value)
+            };
+            match selected {
+                Selection::All(base) => {
+                    let mut remaining = leaf_bits;
+                    while remaining != 0 {
+                        let slot = remaining.trailing_zeros();
+                        remaining &= remaining - 1;
+                        emit(base | slot)?;
+                    }
+                }
+                Selection::Range { base, start, end } => {
+                    let mut remaining = leaf_bits;
+                    while remaining != 0 {
+                        let slot = remaining.trailing_zeros();
+                        remaining &= remaining - 1;
+                        let key = base | slot;
+                        if (start..=end).contains(&key) {
+                            emit(key)?;
+                        }
+                    }
+                }
+                Selection::Keys(keys) => {
+                    for &key in keys {
+                        emit(key)?;
+                    }
+                }
+            }
+        } else {
+            if (object.kind, object.version) != (8, 1) {
+                return Err(corrupt("indexed table branch kind"));
+            }
+            let [id, kind, version, data] = super::cbor_view::admitted(&object.bytes)?.fields()?;
+            if id.text()? != ID || kind.text()? != "branch" || version.uint()? != u64::from(VERSION)
+            {
+                return Err(corrupt("indexed table branch type"));
+            }
+            let next_level = level - 1;
+            let next_bits = bitmap(data.bytes()?, object.children.len(), next_level)?;
+            if next_bits == 0 {
+                return Err(corrupt("empty indexed table branch"));
+            }
+            traverse_radix_store(
+                store,
+                next_level,
+                next_bits,
+                selected,
+                &object.children,
+                budget,
+                visit,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Semantic validator for `sac.indexed_table.v1` (both radix and dense layouts).
+pub struct IndexedTableValidator;
+
+impl<S: ObjectStore + ?Sized> ProfileValidator<S> for IndexedTableValidator {
+    fn id(&self) -> &str {
+        ID
+    }
+    fn version(&self) -> u32 {
+        VERSION
+    }
+    fn validate(
+        &self,
+        store: &S,
+        _snapshot: &SnapshotProfiles,
+        root: &ProfileRoot,
+        limits: &Limits,
+    ) -> Result<()> {
+        let layout = if root.payload().len() == 4 {
+            Layout::Radix(bitmap(root.payload(), root.children().len(), ROOT)?)
+        } else {
+            Layout::Dense(dense::Dense::open(root.payload(), root.children())?)
+        };
+        match layout {
+            Layout::Radix(bits) => {
+                let mut budget = Budget::new(limits.clone());
+                budget.depth(BRANCH_LEVELS)?;
+                traverse_radix_store(
+                    store,
+                    ROOT,
+                    bits,
+                    Selection::All(0),
+                    root.children(),
+                    &mut budget,
+                    &mut |_, _| Ok(()),
+                )?;
+                budget.time()
+            }
+            Layout::Dense(dense) => {
+                dense.traverse_store(store, root, Selection::All(0), limits, |_, _| Ok(()))
+            }
+        }
+    }
+}
+
+/// An indexed-table reader backed by any [`ObjectStore`] (`NativeReader`,
+/// `NativeStore`, `MemoryStore`, `PositionalStore`, or a trait object).
+///
+/// Use [`IndexedTable`] when reading directly from a [`PositionalStore`] for
+/// zero-copy mapped frame views; use `StoreIndexedTable` to read the same
+/// `sac.indexed_table.v1` profile (radix or dense) from any `ObjectStore`.
+pub struct StoreIndexedTable<'a, S: ObjectStore + ?Sized> {
+    store: &'a S,
+    root: ProfileRoot,
+    layout: Layout,
+}
+
+impl<'a, S: ObjectStore + ?Sized> StoreIndexedTable<'a, S> {
+    /// Open the table declared by `snapshot` in `store`, or return `None` if
+    /// the snapshot declares no `sac.indexed_table.v1` profile.
+    pub fn open(store: &'a S, snapshot: ObjectRef, limits: &Limits) -> Result<Option<Self>> {
+        let profiles = SnapshotProfiles::discover(store, snapshot, limits)?;
+        let Some(root) = profiles.open_root(store, ID, VERSION, limits, |_| false)? else {
+            return Ok(None);
+        };
+        let layout = if root.payload().len() == 4 {
+            Layout::Radix(bitmap(root.payload(), root.children().len(), ROOT)?)
+        } else {
+            Layout::Dense(dense::Dense::open(root.payload(), root.children())?)
+        };
+        Ok(Some(Self {
+            store,
+            root,
+            layout,
+        }))
+    }
+
+    /// Partition a sorted key slice for parallel visits.
+    pub fn partition_keys<'keys>(
+        &self,
+        keys: &'keys [u32],
+        max_parts: std::num::NonZeroUsize,
+    ) -> Result<Vec<&'keys [u32]>> {
+        if !keys.is_sorted() {
+            return Err(corrupt("indexed table lookup keys must not decrease"));
+        }
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let width = keys.len().div_ceil(max_parts.get());
+        Ok(match self.layout {
+            Layout::Radix(_) => keys.chunks(width).collect(),
+            Layout::Dense(dense) => dense.partition_keys(keys, max_parts.get()),
+        })
+    }
+
+    /// Visit each requested key in nondecreasing order, including duplicates and misses.
+    pub fn visit(
+        &self,
+        keys: &[u32],
+        limits: &Limits,
+        visit: impl FnMut(u32, Option<&[u8]>) -> Result<()>,
+    ) -> Result<()> {
+        if !keys.is_sorted() {
+            return Err(corrupt("indexed table lookup keys must not decrease"));
+        }
+        self.traverse(Selection::Keys(keys), limits, visit)
+    }
+
+    /// Return the authenticated bytes of one key, or `None` if absent.
+    pub fn get(&self, key: u32, limits: &Limits) -> Result<Option<Vec<u8>>> {
+        let mut found = None;
+        self.visit(&[key], limits, |_, value| {
+            found = value.map(<[u8]>::to_vec);
+            Ok(())
+        })?;
+        Ok(found)
+    }
+
+    /// Visit every present `(key, value)` within `range` in ascending key order.
+    /// Out-of-range branches, shards, and blocks are pruned without reading them.
+    pub fn visit_range(
+        &self,
+        range: std::ops::RangeInclusive<u32>,
+        limits: &Limits,
+        mut visit: impl FnMut(u32, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let (start, end) = (*range.start(), *range.end());
+        if start > end {
+            return Ok(());
+        }
+        self.traverse(
+            Selection::Range {
+                base: 0,
+                start,
+                end,
+            },
+            limits,
+            |key, value| {
+                visit(
+                    key,
+                    value.expect("range traversal visits only present values"),
+                )
+            },
+        )
+    }
+
+    /// Authenticate all rows once into an independent [`PreparedTable`].
+    pub fn prepare(&self, limits: &Limits) -> Result<PreparedTable> {
+        let mut table = PreparedTable::default();
+        let scratch = match self.layout {
+            Layout::Radix(_) => ROUTE_MEMORY,
+            Layout::Dense(dense) => dense.scratch_bound(),
+        };
+        let memory = limits.max_memory_bytes.saturating_sub(scratch);
+        self.traverse(Selection::All(0), limits, |key, value| {
+            let value = value.expect("full traversal visits only present values");
+            let length = table.values.len().saturating_add(value.len());
+            let end = u32::try_from(length).map_err(|_| Error::Limit("prepared table bytes"))?;
+            let row_capacity = capacity(&table.rows, table.rows.len() + 1);
+            let value_capacity = capacity(&table.values, length);
+            if row_capacity
+                .saturating_mul(size_of::<Row>())
+                .saturating_add(value_capacity)
+                > memory
+            {
+                return Err(Error::Limit("resident memory"));
+            }
+            table.reserve(row_capacity, value_capacity)?;
+            table.values.extend_from_slice(value);
+            table.rows.push(Row { key, end });
+            Ok(())
+        })?;
+        table.dense_start = table.rows.first().and_then(|first| {
+            let last = table.rows.last().unwrap();
+            (u64::from(last.key - first.key) + 1 == table.rows.len() as u64).then_some(first.key)
+        });
+        Ok(table)
+    }
+
+    fn traverse(
+        &self,
+        selection: Selection<'_>,
+        limits: &Limits,
+        mut visit: impl FnMut(u32, Option<&[u8]>) -> Result<()>,
+    ) -> Result<()> {
+        match self.layout {
+            Layout::Radix(bits) => {
+                let mut budget = Budget::new(limits.clone());
+                budget.depth(BRANCH_LEVELS)?;
+                traverse_radix_store(
+                    self.store,
+                    ROOT,
+                    bits,
+                    selection,
+                    self.root.children(),
+                    &mut budget,
+                    &mut visit,
+                )?;
+                budget.time()
+            }
+            Layout::Dense(dense) => {
+                dense.traverse_store(self.store, &self.root, selection, limits, visit)
+            }
+        }
     }
 }
 
@@ -778,5 +1174,261 @@ mod tests {
             reader.visit(&[0], &limits, |_, _| unreachable!()),
             Err(Error::Corrupt(_))
         ));
+    }
+
+    #[test]
+    fn store_indexed_table_reads_radix_and_dense_from_any_object_store() {
+        let limits = Limits::default();
+        for is_dense in [false, true] {
+            let mut store = MemoryStore::sealed();
+            let profile = if is_dense {
+                build_dense(
+                    &mut store,
+                    100,
+                    [b"zero".as_slice(), b"one", b"two", b"three"],
+                    &limits,
+                )
+                .unwrap()
+            } else {
+                build(
+                    &mut store,
+                    [
+                        (100u32, b"zero".as_slice()),
+                        (101, b"one"),
+                        (102, b"two"),
+                        (103, b"three"),
+                    ],
+                    &limits,
+                )
+                .unwrap()
+            };
+            publish(&mut store, profile);
+            let snap = store.reader().unwrap().snapshot().unwrap();
+
+            // Read directly from MemoryStore (no PositionalStore required).
+            let table = StoreIndexedTable::open(&store, snap, &limits)
+                .unwrap()
+                .unwrap();
+            let mut seen = Vec::new();
+            table
+                .visit(&[99, 100, 102, 104], &limits, |k, v| {
+                    seen.push((k, v.map(|b| b.to_vec())));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                seen,
+                vec![
+                    (99, None),
+                    (100, Some(b"zero".to_vec())),
+                    (102, Some(b"two".to_vec())),
+                    (104, None),
+                ]
+            );
+            let prepared = table.prepare(&limits).unwrap();
+            assert_eq!(prepared.get(101), Some(&b"one"[..]));
+            assert_eq!(prepared.get(103), Some(&b"three"[..]));
+
+            #[cfg(feature = "native")]
+            {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("table.sac");
+                std::fs::write(&path, store.as_bytes()).unwrap();
+                let native = crate::v1::NativeReader::open(&path).unwrap();
+                let nsnap = native.reader().snapshot().unwrap();
+                let ntable = StoreIndexedTable::open(&native, nsnap, &limits)
+                    .unwrap()
+                    .unwrap();
+                let mut nseen = Vec::new();
+                ntable
+                    .visit(&[100, 103], &limits, |k, v| {
+                        nseen.push((k, v.map(|b| b.to_vec())));
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(
+                    nseen,
+                    vec![
+                        (100, Some(b"zero".to_vec())),
+                        (103, Some(b"three".to_vec()))
+                    ]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn get_and_pruned_visit_range_work_across_radix_and_dense_tables() {
+        let limits = Limits::default();
+        // 1. Radix table spanning 0, clustered middle keys, and u32::MAX.
+        {
+            let mut store = MemoryStore::sealed();
+            let rows: Vec<(u32, Vec<u8>)> = [0u32, 7, 8, 500, 501, 502, 100_000, u32::MAX]
+                .into_iter()
+                .map(|k| (k, format!("v{k}").into_bytes()))
+                .collect();
+            let prof = build(
+                &mut store,
+                rows.iter().map(|(k, v)| (*k, v.as_slice())),
+                &limits,
+            )
+            .unwrap();
+            publish(&mut store, prof);
+            let snap = store.reader().unwrap().snapshot().unwrap();
+            let pos = PositionalStore::open(store.as_bytes()).unwrap();
+            let pos_tbl = IndexedTable::open(&pos, &limits).unwrap().unwrap();
+            let store_tbl = StoreIndexedTable::open(&store, snap, &limits)
+                .unwrap()
+                .unwrap();
+
+            for (k, v) in &rows {
+                assert_eq!(
+                    pos_tbl.get(*k, &limits).unwrap().as_deref(),
+                    Some(v.as_slice())
+                );
+                assert_eq!(
+                    store_tbl.get(*k, &limits).unwrap().as_deref(),
+                    Some(v.as_slice())
+                );
+            }
+            assert_eq!(pos_tbl.get(9, &limits).unwrap(), None);
+            assert_eq!(store_tbl.get(u32::MAX - 1, &limits).unwrap(), None);
+
+            // Empty / inverted ranges and root-pruned absent ranges read zero frames.
+            let zero_frames = Limits {
+                max_frames: 0,
+                ..limits.clone()
+            };
+            let inverted = std::ops::RangeInclusive::new(500, 100);
+            pos_tbl
+                .visit_range(inverted.clone(), &zero_frames, |_, _| unreachable!())
+                .unwrap();
+            store_tbl
+                .visit_range(inverted, &zero_frames, |_, _| unreachable!())
+                .unwrap();
+            pos_tbl
+                .visit_range(
+                    (1 << 29)..=((1 << 30) - 1),
+                    &zero_frames,
+                    |_, _| unreachable!(),
+                )
+                .unwrap();
+            pos_tbl
+                .visit_range(10..=499, &limits, |_, _| unreachable!())
+                .unwrap();
+
+            // Mid-range query prunes distant branches (fits in single-leaf budget).
+            let single_leaf = Limits {
+                max_frames: BRANCH_LEVELS as u64,
+                ..limits.clone()
+            };
+            let mut got_pos = Vec::new();
+            pos_tbl
+                .visit_range(500..=502, &single_leaf, |k, v| {
+                    got_pos.push((k, v.to_vec()));
+                    Ok(())
+                })
+                .unwrap();
+            let mut got_store = Vec::new();
+            store_tbl
+                .visit_range(500..=502, &single_leaf, |k, v| {
+                    got_store.push((k, v.to_vec()));
+                    Ok(())
+                })
+                .unwrap();
+            let expected = vec![
+                (500, b"v500".to_vec()),
+                (501, b"v501".to_vec()),
+                (502, b"v502".to_vec()),
+            ];
+            assert_eq!(got_pos, expected);
+            assert_eq!(got_store, expected);
+
+            // Boundary range including u32::MAX.
+            let mut hi = Vec::new();
+            pos_tbl
+                .visit_range(100_000..=u32::MAX, &limits, |k, v| {
+                    hi.push((k, v.to_vec()));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                hi,
+                vec![
+                    (100_000, b"v100000".to_vec()),
+                    (u32::MAX, format!("v{}", u32::MAX).into_bytes())
+                ]
+            );
+        }
+
+        // 2. Multi-shard dense table (> ROWS_PER_SHARD = 2048) verifies shard pruning.
+        {
+            let mut store = MemoryStore::sealed();
+            let count = 5000u32;
+            let first = 1000u32;
+            let prof = build_dense(
+                &mut store,
+                first,
+                (0..count).map(|i| format!("d{i}").into_bytes()),
+                &limits,
+            )
+            .unwrap();
+            publish(&mut store, prof);
+            let snap = store.reader().unwrap().snapshot().unwrap();
+            let pos = PositionalStore::open(store.as_bytes()).unwrap();
+            let pos_tbl = IndexedTable::open(&pos, &limits).unwrap().unwrap();
+            let store_tbl = StoreIndexedTable::open(&store, snap, &limits)
+                .unwrap()
+                .unwrap();
+
+            assert_eq!(pos_tbl.get(999, &limits).unwrap(), None);
+            assert_eq!(
+                pos_tbl.get(1000, &limits).unwrap().as_deref(),
+                Some(&b"d0"[..])
+            );
+            assert_eq!(
+                store_tbl.get(5999, &limits).unwrap().as_deref(),
+                Some(&b"d4999"[..])
+            );
+            assert_eq!(store_tbl.get(6000, &limits).unwrap(), None);
+
+            // Out-of-range query loads 0 frames.
+            let zero_frames = Limits {
+                max_frames: 0,
+                ..limits.clone()
+            };
+            pos_tbl
+                .visit_range(0..=999, &zero_frames, |_, _| unreachable!())
+                .unwrap();
+            store_tbl
+                .visit_range(6000..=u32::MAX, &zero_frames, |_, _| unreachable!())
+                .unwrap();
+
+            // Single-shard query (keys 3500..=3503 live entirely in shard 1) loads
+            // only 2 frames (1 directory + 1 slab) instead of all 3 shards (6 frames).
+            let one_shard = Limits {
+                max_frames: 2,
+                ..limits.clone()
+            };
+            let mut got_pos = Vec::new();
+            pos_tbl
+                .visit_range(3500..=3503, &one_shard, |k, v| {
+                    got_pos.push((k, v.to_vec()));
+                    Ok(())
+                })
+                .unwrap();
+            let mut got_store = Vec::new();
+            store_tbl
+                .visit_range(3500..=3503, &one_shard, |k, v| {
+                    got_store.push((k, v.to_vec()));
+                    Ok(())
+                })
+                .unwrap();
+            let expected: Vec<(u32, Vec<u8>)> = (3500..=3503)
+                .map(|k| (k, format!("d{}", k - first).into_bytes()))
+                .collect();
+            assert_eq!(got_pos, expected);
+            assert_eq!(got_store, expected);
+        }
     }
 }

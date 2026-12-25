@@ -11,9 +11,12 @@ use std::{
     time::Duration,
 };
 
+/// Bounds on what an [`HttpSource`] requests and keeps.
 #[derive(Clone, Copy, Debug)]
 pub struct HttpLimits {
+    /// Largest single range.
     pub max_range_bytes: usize,
+    /// Time limit for one request, including its body.
     pub request_timeout: Duration,
     /// Resident raw payload plus allocated LRU entry slots (not decoded objects).
     pub max_cache_bytes: usize,
@@ -50,6 +53,7 @@ struct CacheEntry {
 struct RawCache {
     entries: VecDeque<CacheEntry>,
     payload_bytes: usize,
+    in_flight_bytes: usize,
     metadata_bytes: usize,
     budget: usize,
 }
@@ -64,6 +68,7 @@ impl RawCache {
             return Self {
                 entries: VecDeque::new(),
                 payload_bytes: 0,
+                in_flight_bytes: 0,
                 metadata_bytes: 0,
                 budget,
             };
@@ -71,6 +76,7 @@ impl RawCache {
         Self {
             entries,
             payload_bytes: 0,
+            in_flight_bytes: 0,
             metadata_bytes,
             budget,
         }
@@ -101,7 +107,11 @@ impl RawCache {
     fn prepare(&mut self, length: usize) {
         while !self.entries.is_empty()
             && (self.entries.len() == self.entries.capacity()
-                || self.payload_bytes + length > self.capacity())
+                || self
+                    .payload_bytes
+                    .saturating_add(self.in_flight_bytes)
+                    .saturating_add(length)
+                    > self.capacity())
         {
             if let Some(old) = self.entries.pop_front() {
                 self.payload_bytes -= old.bytes.len();
@@ -109,7 +119,9 @@ impl RawCache {
         }
     }
     fn insert(&mut self, offset: u64, bytes: Box<[u8]>) {
-        if self.entries.capacity() == 0 || bytes.len() > self.capacity() {
+        if self.entries.capacity() == 0
+            || bytes.len().saturating_add(self.in_flight_bytes) > self.capacity()
+        {
             return;
         }
         self.prepare(bytes.len());
@@ -117,17 +129,37 @@ impl RawCache {
         self.entries.push_back(CacheEntry { offset, bytes });
     }
 }
+
+struct InFlightGuard<'a> {
+    cache: &'a Mutex<RawCache>,
+    reserved: usize,
+}
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.in_flight_bytes = cache.in_flight_bytes.saturating_sub(self.reserved);
+        }
+    }
+}
+/// What an [`HttpSource`] has requested so far.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HttpStatistics {
+    /// Requests that learned the length and version of the archive.
     pub discovery_requests: u64,
+    /// Range requests, including repeated ones.
     pub range_requests: u64,
+    /// Bytes that those ranges cover.
     pub requested_bytes: u64,
     /// Actual response-body bytes consumed, excluding HTTP/TLS headers.
     pub response_bytes: u64,
     /// Caller-requested raw bytes, including cache hits, before read-ahead.
     pub logical_bytes: u64,
+    /// Reads that the cache answered.
     pub cache_hits: u64,
+    /// Bytes that the cache holds.
     pub cache_payload_bytes: usize,
+    /// Memory that the cache holds, with its bookkeeping.
     pub cache_resident_bytes: usize,
 }
 /// One exact representation selected by a strong ETag and Content-Length.
@@ -148,9 +180,65 @@ pub struct HttpSource {
     hits: AtomicU64,
     cache: Mutex<RawCache>,
 }
+/// Attempts for one request. Every attempt pins the same representation.
+const ATTEMPTS: u32 = 5;
+
 fn network(error: reqwest::Error) -> Error {
+    let kind = if error.is_timeout() {
+        std::io::ErrorKind::TimedOut
+    } else {
+        std::io::ErrorKind::Other
+    };
     // Do not include a URL that might carry credentials or a secret query.
-    Error::Io(std::io::Error::other(error.without_url()))
+    Error::Io(std::io::Error::new(kind, error.without_url()))
+}
+/// Whether a server that restarts or is busy explains this response.
+fn temporary(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
+}
+/// Why one attempt failed, and whether another one can succeed.
+enum Failure {
+    Temporary(Error),
+    Final(Error),
+}
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        Self::Final(error)
+    }
+}
+/// Send a read-only request once.
+fn send(request: reqwest::blocking::RequestBuilder) -> Attempt<reqwest::blocking::Response> {
+    match request.send() {
+        Ok(response) if temporary(response.status()) => Err(Failure::Temporary(
+            Error::Unsupported(format!("HTTP status {}", response.status())),
+        )),
+        Ok(response) => Ok(response),
+        // Another attempt could use the whole time limit again.
+        Err(error) if error.is_timeout() => Err(Failure::Final(network(error))),
+        Err(error) => Err(Failure::Temporary(network(error))),
+    }
+}
+type Attempt<T> = std::result::Result<T, Failure>;
+
+/// Repeat an attempt after a temporary failure, with growing pauses.
+fn retry<T>(mut attempt: impl FnMut(u32) -> Attempt<T>) -> Result<T> {
+    let mut count = 1;
+    loop {
+        match attempt(count) {
+            Ok(value) => return Ok(value),
+            Err(Failure::Temporary(_)) if count < ATTEMPTS => {
+                std::thread::sleep(Duration::from_millis(125 << count));
+                count += 1;
+            }
+            Err(Failure::Temporary(error) | Failure::Final(error)) => return Err(error),
+        }
+    }
 }
 fn identity(headers: &header::HeaderMap) -> Result<()> {
     if headers
@@ -172,6 +260,9 @@ fn decimal(value: Option<&header::HeaderValue>) -> Result<u64> {
     value.parse().map_err(|_| Error::Limit("HTTP length"))
 }
 impl HttpSource {
+    /// Learn the length and version of an archive at `url`, for later ranges.
+    /// Needs a strong entity tag. Plain HTTP and redirects are refused where
+    /// they could expose or replace data.
     pub fn open(url: &str, limits: HttpLimits) -> Result<Self> {
         Self::open_with_token(url, limits, None)
     }
@@ -185,6 +276,11 @@ impl HttpSource {
         let url = reqwest::Url::parse(url).map_err(|_| corrupt("invalid HTTP source URL"))?;
         if !matches!(url.scheme(), "http" | "https") || url.fragment().is_some() {
             return Err(Error::Unsupported("HTTP source scheme or fragment".into()));
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(Error::Unsupported(
+                "HTTP source URL must not contain embedded credentials".into(),
+            ));
         }
         let mut headers = header::HeaderMap::new();
         if let Some(token) = token {
@@ -211,6 +307,7 @@ impl HttpSource {
         let client = Client::builder()
             .default_headers(headers)
             .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(limits.request_timeout.min(Duration::from_secs(10)))
             .timeout(limits.request_timeout)
             .no_gzip()
             .no_brotli()
@@ -218,12 +315,14 @@ impl HttpSource {
             .no_zstd()
             .build()
             .map_err(network)?;
-        let response = client
-            .head(url.clone())
-            .header(header::ACCEPT_ENCODING, "identity")
-            .header(header::CACHE_CONTROL, "no-transform")
-            .send()
-            .map_err(network)?;
+        let response = retry(|_| {
+            send(
+                client
+                    .head(url.clone())
+                    .header(header::ACCEPT_ENCODING, "identity")
+                    .header(header::CACHE_CONTROL, "no-transform"),
+            )
+        })?;
         if response.status() != StatusCode::OK {
             return Err(Error::Unsupported(format!(
                 "HTTP version discovery status {}",
@@ -274,6 +373,7 @@ impl HttpSource {
             cache: Mutex::new(RawCache::new(limits.max_cache_bytes)),
         })
     }
+    /// Requests and bytes so far.
     pub fn statistics(&self) -> HttpStatistics {
         let cache = self.cache.lock().unwrap_or_else(|error| error.into_inner());
         HttpStatistics {
@@ -287,6 +387,8 @@ impl HttpSource {
             cache_resident_bytes: cache.metadata_bytes + cache.payload_bytes,
         }
     }
+    /// The entity tag that every request names, so that a changed archive is
+    /// noticed.
     pub fn etag(&self) -> &[u8] {
         self.etag.as_bytes()
     }
@@ -318,87 +420,139 @@ impl ReadAt for HttpSource {
         }
         self.logical
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        // Serialize cache lookup/fetch so observed version invalidation prevents
-        // a concurrent cache hit from returning a stale pinned representation.
-        let mut cache = self.cache.lock().map_err(|_| Error::Poisoned)?;
-        self.len()?;
-        if cache.copy(offset, bytes) {
-            self.hits.fetch_add(1, Ordering::Relaxed);
+        // Check cache under the lock, then release the lock before network I/O
+        // so concurrent readers and `statistics()` never stall on retries.
+        let (start, span, cacheable) = {
+            let mut cache = self.cache.lock().map_err(|_| Error::Poisoned)?;
             self.len()?;
-            return Ok(());
-        }
-        let extra = if bytes.len() <= self.limits.read_ahead_bytes && cache.entries.capacity() != 0
-        {
-            self.limits
-                .read_ahead_bytes
-                .min(self.limits.max_range_bytes.saturating_sub(bytes.len()))
-                .min(cache.capacity().saturating_sub(bytes.len()))
-        } else {
-            0
+            if cache.copy(offset, bytes) {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                self.len()?;
+                return Ok(());
+            }
+            let extra =
+                if bytes.len() <= self.limits.read_ahead_bytes && cache.entries.capacity() != 0 {
+                    self.limits
+                        .read_ahead_bytes
+                        .min(self.limits.max_range_bytes.saturating_sub(bytes.len()))
+                        .min(
+                            cache
+                                .capacity()
+                                .saturating_sub(cache.in_flight_bytes)
+                                .saturating_sub(bytes.len()),
+                        )
+                } else {
+                    0
+                };
+            let start = offset.saturating_sub(extra as u64);
+            let span =
+                usize::try_from(end - start).map_err(|_| Error::Limit("HTTP range extent"))?;
+            // Bound concurrent in-flight cache allocations against `max_cache_bytes`.
+            // If peers already fill the cache budget, stream directly into the
+            // caller's slice without allocating an extra cache buffer.
+            let cacheable = cache.entries.capacity() != 0
+                && cache.in_flight_bytes.saturating_add(span) <= cache.capacity();
+            if cacheable {
+                // Evict before allocating the fetch buffer so resident + in-flight
+                // bytes stay strictly within budget.
+                cache.prepare(span);
+                cache.in_flight_bytes += span;
+            }
+            (start, span, cacheable)
         };
-        let start = offset.saturating_sub(extra as u64);
-        let span = usize::try_from(end - start).map_err(|_| Error::Limit("HTTP range extent"))?;
-        // Include the single overflow probe before initiating the operation.
-        let reservation = (span as u64)
-            .checked_add(1)
-            .ok_or(Error::Limit("HTTP wire bytes"))?;
-        if reservation
-            > self
-                .limits
-                .max_wire_bytes
-                .saturating_sub(self.reserved.load(Ordering::Relaxed))
-        {
-            return Err(Error::Limit("HTTP wire bytes"));
-        }
-        self.requests.fetch_add(1, Ordering::Relaxed);
-        self.reserved.fetch_add(reservation, Ordering::Relaxed);
-        self.requested.fetch_add(span as u64, Ordering::Relaxed);
-        let result = if span <= cache.capacity() && cache.entries.capacity() != 0 {
-            // Reserve the incoming payload before allocation so old entries
-            // and the fetch buffer never exceed the same resident byte budget.
-            cache.prepare(span);
+        let mut flight = InFlightGuard {
+            cache: &self.cache,
+            reserved: if cacheable { span } else { 0 },
+        };
+        self.account(if cacheable { span } else { bytes.len() } as u64)?;
+        let (result, fetched) = if cacheable {
             let mut fetched = vec![0; span];
             let result = self.fetch(start, &mut fetched);
-            if result.is_ok() {
-                bytes.copy_from_slice(&fetched[(offset - start) as usize..]);
-                cache.insert(start, fetched.into_boxed_slice());
-            }
-            result
+            (result, Some(fetched))
         } else {
-            self.fetch(offset, bytes)
+            (self.fetch(offset, bytes), None)
         };
+        let mut cache = self.cache.lock().map_err(|_| Error::Poisoned)?;
+        if flight.reserved > 0 {
+            cache.in_flight_bytes = cache.in_flight_bytes.saturating_sub(flight.reserved);
+            flight.reserved = 0;
+        }
         if self.invalidated.load(Ordering::Acquire) {
             cache.clear();
+            return match result {
+                Err(error) => Err(error),
+                Ok(()) => Err(corrupt("HTTP source view has been invalidated")),
+            };
+        }
+        if result.is_ok()
+            && let Some(fetched) = fetched
+        {
+            bytes.copy_from_slice(&fetched[(offset - start) as usize..]);
+            cache.insert(start, fetched.into_boxed_slice());
         }
         result
     }
 }
 impl HttpSource {
+    /// Charge one request before it is sent, including the single byte that
+    /// detects an oversized response.
+    fn account(&self, span: u64) -> Result<()> {
+        let limit = Error::Limit("HTTP wire bytes");
+        let Some(reservation) = span.checked_add(1) else {
+            return Err(limit);
+        };
+        let reserved = self
+            .reserved
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (reservation <= self.limits.max_wire_bytes.saturating_sub(current))
+                    .then_some(current + reservation)
+            });
+        if reserved.is_err() {
+            return Err(limit);
+        }
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        self.requested.fetch_add(span, Ordering::Relaxed);
+        Ok(())
+    }
+    /// Every attempt pins the same version, so a server that stops within a
+    /// response cannot make a later attempt mix two versions.
     fn fetch(&self, offset: u64, bytes: &mut [u8]) -> Result<()> {
+        let mut interrupted = false;
+        let result = retry(|count| {
+            if count > 1 {
+                self.account(bytes.len() as u64)?;
+            }
+            self.fetch_once(offset, bytes, &mut interrupted)
+        });
+        if result.is_err() && interrupted {
+            self.invalidated.store(true, Ordering::Release);
+        }
+        result
+    }
+    fn fetch_once(&self, offset: u64, bytes: &mut [u8], interrupted: &mut bool) -> Attempt<()> {
         let end = offset + bytes.len() as u64;
-        let response = self
-            .client
-            .get(self.url.clone())
-            .header(header::ACCEPT_ENCODING, "identity")
-            .header(header::CACHE_CONTROL, "no-transform")
-            .header(header::IF_MATCH, self.etag.clone())
-            .header(header::RANGE, format!("bytes={offset}-{}", end - 1))
-            .send()
-            .map_err(network)?;
+        let response = send(
+            self.client
+                .get(self.url.clone())
+                .header(header::ACCEPT_ENCODING, "identity")
+                .header(header::CACHE_CONTROL, "no-transform")
+                .header(header::IF_MATCH, self.etag.clone())
+                .header(header::RANGE, format!("bytes={offset}-{}", end - 1)),
+        )?;
         if response.status() == StatusCode::OK {
             self.invalidated.store(true, Ordering::Release);
-            return Err(Error::Unsupported(
+            return Err(Failure::Final(Error::Unsupported(
                 "HTTP server ignored Range; a full download was not authorized".into(),
-            ));
+            )));
         }
         if response.status() == StatusCode::PRECONDITION_FAILED {
-            return Err(self.changed("HTTP source version changed"));
+            return Err(self.changed("HTTP source version changed").into());
         }
         if response.status() != StatusCode::PARTIAL_CONTENT {
-            return Err(Error::Unsupported(format!(
+            return Err(Failure::Final(Error::Unsupported(format!(
                 "HTTP range status {}",
                 response.status()
-            )));
+            ))));
         }
         for name in [
             header::ETAG,
@@ -407,14 +561,14 @@ impl HttpSource {
             header::CONTENT_ENCODING,
         ] {
             if response.headers().get_all(name).iter().count() > 1 {
-                return Err(self.changed("ambiguous HTTP range headers"));
+                return Err(self.changed("ambiguous HTTP range headers").into());
             }
         }
         if identity(response.headers()).is_err() {
-            return Err(self.changed("HTTP range changed content encoding"));
+            return Err(self.changed("HTTP range changed content encoding").into());
         }
         if response.headers().get(header::ETAG) != Some(&self.etag) {
-            return Err(self.changed("HTTP source ETag changed or missing"));
+            return Err(self.changed("HTTP source ETag changed or missing").into());
         }
         let expected = format!("bytes {offset}-{}/{length}", end - 1, length = self.length);
         if response
@@ -423,38 +577,149 @@ impl HttpSource {
             .and_then(|v| v.to_str().ok())
             != Some(expected.as_str())
         {
-            return Err(self.changed("HTTP Content-Range does not match pinned request"));
+            return Err(self
+                .changed("HTTP Content-Range does not match pinned request")
+                .into());
         }
         if response.headers().contains_key(header::CONTENT_LENGTH)
             && decimal(response.headers().get(header::CONTENT_LENGTH))? != bytes.len() as u64
         {
-            return Err(self.changed("HTTP response length differs from requested range"));
+            return Err(self
+                .changed("HTTP response length differs from requested range")
+                .into());
         }
         // The destination already has the caller's bounded allocation. Stream
         // directly into it and probe exactly one additional byte for overflow.
         let mut response = response;
+        let mut broken = |error: std::io::Error| {
+            *interrupted = true;
+            if error.kind() == std::io::ErrorKind::TimedOut {
+                Failure::Final(Error::Io(error))
+            } else {
+                Failure::Temporary(Error::Io(error))
+            }
+        };
         let mut done = 0;
         while done < bytes.len() {
-            let n = response.read(&mut bytes[done..]).map_err(|error| {
-                self.invalidated.store(true, Ordering::Release);
-                Error::Io(error)
-            })?;
+            let n = response.read(&mut bytes[done..]).map_err(&mut broken)?;
             self.returned.fetch_add(n as u64, Ordering::Relaxed);
             if n == 0 {
-                return Err(self.changed("short HTTP range response"));
+                return Err(self.changed("short HTTP range response").into());
             }
             done += n;
         }
         let mut extra = [0];
-        let n = response.read(&mut extra).map_err(|error| {
-            self.invalidated.store(true, Ordering::Release);
-            Error::Io(error)
-        })?;
+        let n = response.read(&mut extra).map_err(&mut broken)?;
         self.returned.fetch_add(n as u64, Ordering::Relaxed);
         if n != 0 {
-            return Err(self.changed("oversized HTTP range response"));
+            return Err(self.changed("oversized HTTP range response").into());
         }
         self.len()?;
+        Ok(())
+    }
+}
+
+/// First window of a sequential reader.
+const FIRST_WINDOW: usize = 64 << 10;
+/// Frames that a sequential reader skips, such as an extent page.
+const SKIP: u64 = 64 << 10;
+
+/// Fetches larger and larger windows for a sequential reader.
+///
+/// Reading a large resource takes one read for each stored part. At a distance
+/// each would cost a round trip. When reads follow each other, this source
+/// fetches twice as much each time, up to a limit. Other reads pass through and
+/// do not disturb the window, so a reader can visit index pages in between.
+pub struct ReadAhead<S> {
+    source: S,
+    length: u64,
+    largest: usize,
+    stream: Mutex<Stream>,
+}
+#[derive(Default)]
+struct Stream {
+    start: u64,
+    window: Vec<u8>,
+    size: usize,
+    /// Where the last read that passed through ended.
+    last: Option<u64>,
+}
+impl Stream {
+    /// Copy what the window holds of a read, and return its length.
+    fn copy(&self, offset: u64, bytes: &mut [u8]) -> usize {
+        let Some(from) = offset.checked_sub(self.start) else {
+            return 0;
+        };
+        let held = usize::try_from(from)
+            .ok()
+            .and_then(|from| self.window.get(from..))
+            .unwrap_or_default();
+        let count = held.len().min(bytes.len());
+        bytes[..count].copy_from_slice(&held[..count]);
+        count
+    }
+    fn end(&self) -> u64 {
+        self.start + self.window.len() as u64
+    }
+}
+impl<S: ReadAt> ReadAhead<S> {
+    /// `largest` bounds the window, and with it the memory of this source.
+    pub fn new(source: S, largest: usize) -> Result<Self> {
+        Ok(Self {
+            length: source.len()?,
+            source,
+            largest,
+            stream: Mutex::default(),
+        })
+    }
+    /// The source that is read ahead.
+    pub fn source(&self) -> &S {
+        &self.source
+    }
+}
+impl<S: ReadAt> ReadAt for ReadAhead<S> {
+    fn len(&self) -> Result<u64> {
+        let current = self.source.len()?;
+        if current != self.length {
+            return Err(corrupt("underlying source length changed"));
+        }
+        Ok(self.length)
+    }
+    fn read_exact_at(&self, offset: u64, bytes: &mut [u8]) -> Result<()> {
+        let mut stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(error) = self.len() {
+            stream.window.clear();
+            return Err(error);
+        }
+        let done = stream.copy(offset, bytes);
+        let (offset, bytes) = (offset.saturating_add(done as u64), &mut bytes[done..]);
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let end = stream.end();
+        let resumes = !stream.window.is_empty() && (end..=end + SKIP).contains(&offset);
+        if !resumes && stream.last != Some(offset) {
+            self.source.read_exact_at(offset, bytes)?;
+            stream.last = offset.checked_add(bytes.len() as u64);
+            return Ok(());
+        }
+        let first = bytes.len().max(FIRST_WINDOW);
+        let size = if resumes { stream.size } else { first };
+        stream.size = size.saturating_mul(2).min(self.largest);
+        let rest = self.length.saturating_sub(offset);
+        let count = stream.size.min(usize::try_from(rest).unwrap_or(usize::MAX));
+        if count <= bytes.len() {
+            self.source.read_exact_at(offset, bytes)?;
+            stream.last = offset.checked_add(bytes.len() as u64);
+            return Ok(());
+        }
+        // A failed read leaves an empty window, never a stale one.
+        let mut window = std::mem::take(&mut stream.window);
+        window.resize(count, 0);
+        self.source.read_exact_at(offset, &mut window)?;
+        bytes.copy_from_slice(&window[..bytes.len()]);
+        stream.start = offset;
+        stream.window = window;
         Ok(())
     }
 }
@@ -539,6 +804,66 @@ mod tests {
             assert!(source.read_exact_at(2, &mut [0; 4]).is_err());
             join.join().unwrap();
         }
+    }
+    const UNAVAILABLE: &str =
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    /// A server that restarts closes connections before and within responses.
+    #[test]
+    fn interrupted_and_temporary_responses_are_requested_again() {
+        let whole = range("Content-Length: 4\r\n", "cdef");
+        let cut = range("Content-Length: 4\r\n", "cd");
+        let (url, join) = server(vec![
+            String::new(),
+            UNAVAILABLE.into(),
+            head(),
+            String::new(),
+            UNAVAILABLE.into(),
+            cut,
+            whole,
+        ]);
+        let source = HttpSource::open(&url, HttpLimits::default()).unwrap();
+        let mut data = [0; 4];
+        source.read_exact_at(2, &mut data).unwrap();
+        assert_eq!(&data, b"cdef");
+        let statistics = source.statistics();
+        assert_eq!(statistics.range_requests, 4);
+        assert_eq!(statistics.requested_bytes, 16);
+        for request in &join.join().unwrap()[3..] {
+            assert!(request.contains("if-match: \"v1\""));
+            assert!(request.contains("range: bytes=2-5"));
+        }
+    }
+    #[test]
+    fn retries_respect_the_transfer_budget_and_the_pinned_version() {
+        let limits = HttpLimits {
+            max_wire_bytes: 9,
+            ..HttpLimits::default()
+        };
+        let (url, join) = server(vec![head(), UNAVAILABLE.into()]);
+        let source = HttpSource::open(&url, limits).unwrap();
+        assert!(matches!(
+            source.read_exact_at(2, &mut [0; 4]),
+            Err(Error::Limit("HTTP wire bytes"))
+        ));
+        join.join().unwrap();
+        // The archive was replaced while the server restarted.
+        let replaced = range("Content-Length: 4\r\n", "CDEF").replace("\"v1\"", "\"v2\"");
+        let (url, join) = server(vec![head(), String::new(), replaced]);
+        let source = HttpSource::open(&url, HttpLimits::default()).unwrap();
+        let mut data = [0; 4];
+        assert!(source.read_exact_at(2, &mut data).is_err());
+        assert_eq!(data, [0; 4]);
+        assert!(source.read_exact_at(2, &mut data).is_err());
+        join.join().unwrap();
+    }
+    #[test]
+    fn a_server_that_stays_away_is_an_error_and_not_an_endless_wait() {
+        let (url, join) = server(vec![UNAVAILABLE; ATTEMPTS as usize]);
+        assert!(matches!(
+            HttpSource::open(&url, HttpLimits::default()),
+            Err(Error::Unsupported(reason)) if reason.contains("503")
+        ));
+        assert_eq!(join.join().unwrap().len(), ATTEMPTS as usize);
     }
     #[test]
     fn reject_weak_versions_and_budget_before_range_request() {
@@ -864,5 +1189,227 @@ mod tests {
             after_extent.response_bytes
         );
         assert_eq!(join.join().unwrap().len(), 4);
+    }
+
+    /// Records the reads that reach the source, and can fail the next one.
+    struct Recorded {
+        data: Vec<u8>,
+        reads: std::cell::RefCell<Vec<(u64, usize)>>,
+        fail: std::cell::Cell<bool>,
+    }
+    impl ReadAt for Recorded {
+        fn len(&self) -> Result<u64> {
+            Ok(self.data.len() as u64)
+        }
+        fn read_exact_at(&self, offset: u64, bytes: &mut [u8]) -> Result<()> {
+            if self.fail.take() {
+                return Err(std::io::Error::other("interrupted").into());
+            }
+            self.reads.borrow_mut().push((offset, bytes.len()));
+            self.data.read_exact_at(offset, bytes)
+        }
+    }
+    fn ahead(length: usize, largest: usize) -> ReadAhead<Recorded> {
+        let data = (0..length).map(|i| (i ^ (i >> 8) ^ (i >> 16)) as u8);
+        ReadAhead::new(
+            Recorded {
+                data: data.collect(),
+                reads: Default::default(),
+                fail: Default::default(),
+            },
+            largest,
+        )
+        .unwrap()
+    }
+    #[test]
+    fn sequential_reads_need_few_requests_despite_index_pages_in_between() {
+        let part = 100_000;
+        let source = ahead(20 << 20, 4 << 20);
+        let mut bytes = vec![0; part];
+        for (index, offset) in (0..(20 << 20) - part).step_by(part).enumerate() {
+            source.read_exact_at(offset as u64, &mut bytes).unwrap();
+            assert!(bytes == source.source.data[offset..offset + part]);
+            if index % 16 == 0 {
+                source.read_exact_at(19 << 20, &mut [0; 700]).unwrap();
+            }
+        }
+        let reads = source.source.reads.borrow();
+        let large = reads.iter().filter(|read| read.1 > 700).count();
+        assert!(large <= 12, "{large} for 209 parts");
+        // Nothing but the window's growth is read twice.
+        let total: usize = reads.iter().map(|read| read.1).sum();
+        assert!(total <= 21 << 20, "{total}");
+    }
+    #[test]
+    fn scattered_reads_pass_through_and_the_window_keeps_its_bound() {
+        let source = ahead(8 << 20, 256 << 10);
+        let mut random = 7usize;
+        for _ in 0..2000 {
+            random = random
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let size = (random >> 24) % 9000;
+            let offset = (random >> 34) % ((8 << 20) - size);
+            let mut bytes = vec![0; size];
+            source.read_exact_at(offset as u64, &mut bytes).unwrap();
+            assert!(bytes == source.source.data[offset..offset + size]);
+        }
+        let reads = source.source.reads.borrow();
+        assert!(reads.iter().all(|read| read.1 <= 256 << 10));
+    }
+    #[test]
+    fn read_ahead_stops_at_the_end_and_recovers_from_failures() {
+        let source = ahead(300_000, 1 << 20);
+        let mut bytes = [0; 1000];
+        source.read_exact_at(0, &mut bytes).unwrap();
+        source.source.fail.set(true);
+        assert!(source.read_exact_at(1000, &mut bytes).is_err());
+        for offset in (1000..300_000).step_by(1000) {
+            source.read_exact_at(offset, &mut bytes).unwrap();
+            assert!(bytes == source.source.data[offset as usize..][..1000]);
+        }
+        assert!(source.read_exact_at(299_500, &mut bytes).is_err());
+        assert!(source.read_exact_at(300_000, &mut [0]).is_err());
+        assert!(source.read_exact_at(u64::MAX, &mut [0]).is_err());
+        source.read_exact_at(300_000, &mut []).unwrap();
+    }
+    #[test]
+    fn rejects_embedded_url_credentials_and_propagates_read_ahead_invalidation() {
+        assert!(matches!(
+            HttpSource::open("http://user:pass@127.0.0.1:9/a.sac", HttpLimits::default()),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            HttpSource::open("https://user@example.com/a.sac", HttpLimits::default()),
+            Err(Error::Unsupported(_))
+        ));
+        // Populate ReadAhead window, then invalidate the underlying source.
+        struct Toggle {
+            data: Vec<u8>,
+            invalid: std::cell::Cell<bool>,
+        }
+        impl ReadAt for Toggle {
+            fn len(&self) -> Result<u64> {
+                if self.invalid.get() {
+                    return Err(corrupt("invalidated"));
+                }
+                Ok(self.data.len() as u64)
+            }
+            fn read_exact_at(&self, offset: u64, bytes: &mut [u8]) -> Result<()> {
+                self.len()?;
+                self.data.read_exact_at(offset, bytes)
+            }
+        }
+        let ra = ReadAhead::new(
+            Toggle {
+                data: vec![0x5a; 200_000],
+                invalid: std::cell::Cell::new(false),
+            },
+            1 << 20,
+        )
+        .unwrap();
+        let mut buf = [0u8; 1024];
+        ra.read_exact_at(0, &mut buf).unwrap();
+        ra.read_exact_at(1024, &mut buf).unwrap(); // triggers read-ahead window fill
+        ra.source().invalid.set(true);
+        assert!(ra.len().is_err());
+        // Must fail even for offsets inside the previously populated window.
+        assert!(ra.read_exact_at(2048, &mut buf).is_err());
+    }
+    #[test]
+    fn concurrent_cache_misses_never_exceed_cache_budget() {
+        use std::io::Write as _;
+        let payload = std::sync::Arc::new(
+            (0..(512 * 1024))
+                .map(|i| ((i * 37 + 11) & 0xff) as u8)
+                .collect::<Vec<u8>>(),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let data_bg = payload.clone();
+        let server_join = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !stop_bg.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                let data = data_bg.clone();
+                workers.push(std::thread::spawn(move || {
+                    let mut req = Vec::new();
+                    let mut b = [0u8; 1];
+                    while !req.ends_with(b"\r\n\r\n") && stream.read_exact(&mut b).is_ok() {
+                        req.push(b[0]);
+                    }
+                    let text = String::from_utf8_lossy(&req).to_ascii_lowercase();
+                    if text.starts_with("head ") {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                    } else if let Some(r) = text.lines().find_map(|l| l.strip_prefix("range: bytes="))
+                        && let Some((s, e)) = r.split_once('-')
+                        && let (Ok(start), Ok(end)) = (s.parse::<usize>(), e.parse::<usize>())
+                    {
+                        // Small pause ensures all 8 range GETs genuinely overlap in flight.
+                        std::thread::sleep(Duration::from_millis(15));
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                            end - start + 1,
+                            data.len()
+                        );
+                        let _ = stream.write_all(&data[start..=end]);
+                    }
+                }));
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+        let url = format!("http://{addr}/archive.sac");
+        let budget = 96 * 1024;
+        let source = std::sync::Arc::new(
+            HttpSource::open(
+                &url,
+                HttpLimits {
+                    max_cache_bytes: budget,
+                    read_ahead_bytes: 0,
+                    ..HttpLimits::default()
+                },
+            )
+            .unwrap(),
+        );
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        std::thread::scope(|scope| {
+            for t in 0..8usize {
+                let source = &source;
+                let barrier = &barrier;
+                let payload = &payload;
+                scope.spawn(move || {
+                    barrier.wait();
+                    let offset = t * 64 * 1024;
+                    let mut buf = vec![0u8; 64 * 1024];
+                    source.read_exact_at(offset as u64, &mut buf).unwrap();
+                    assert_eq!(buf, &payload[offset..offset + 64 * 1024]);
+                    let cache = source.cache.lock().unwrap();
+                    assert!(
+                        cache.payload_bytes + cache.in_flight_bytes + cache.metadata_bytes
+                            <= budget
+                    );
+                });
+            }
+        });
+        stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        server_join.join().unwrap();
+        let stats = source.statistics();
+        assert!(stats.cache_resident_bytes <= budget);
+        assert_eq!(source.cache.lock().unwrap().in_flight_bytes, 0);
     }
 }

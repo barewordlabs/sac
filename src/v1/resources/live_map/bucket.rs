@@ -47,24 +47,35 @@ fn body<'a>(object: &'a CanonicalObject, typ: &str) -> Result<cbor_view::Item<'a
 enum ValueView<'a> {
     Inline(&'a [u8]),
     Blob { length: usize, reference: ObjectRef },
+    Tombstone,
 }
 impl ValueView<'_> {
+    fn len(self) -> usize {
+        match self {
+            Self::Inline(bytes) => bytes.len(),
+            Self::Blob { length, .. } => length,
+            Self::Tombstone => 0,
+        }
+    }
     fn owned(self) -> Value {
         match self {
             Self::Inline(v) => Value::Inline(v.to_vec()),
             Self::Blob { length, reference } => Value::Blob { length, reference },
+            Self::Tombstone => Value::Tombstone,
         }
     }
-    fn read<S: ObjectStore + ?Sized>(self, store: &S) -> Result<Vec<u8>> {
+    fn read_optional<S: ObjectStore + ?Sized>(self, store: &S) -> Result<Option<Vec<u8>>> {
         match self {
-            Self::Inline(v) => Ok(v.to_vec()),
+            Self::Tombstone => Ok(None),
+            Self::Inline(v) => Ok(Some(v.to_vec())),
             Self::Blob { length, reference } => {
                 let object = store.get_verified_shared(reference)?;
                 match resolve_view(&object, length)? {
-                    ValueView::Inline(bytes) => Ok(bytes.to_vec()),
+                    ValueView::Inline(bytes) => Ok(Some(bytes.to_vec())),
                     ValueView::Blob { length, reference } => {
-                        Value::Blob { length, reference }.read(store)
+                        Ok(Some(Value::Blob { length, reference }.read(store)?))
                     }
+                    ValueView::Tombstone => Ok(None),
                 }
             }
         }
@@ -95,9 +106,31 @@ fn resolve_view(object: &CanonicalObject, length: usize) -> Result<ValueView<'_>
         _ => Err(bad("value storage/children")),
     }
 }
-fn resolve<S: ObjectStore + ?Sized>(store: &S, value: Value) -> Result<Value> {
+/// Store a value unless it fits into the bucket of its key.
+pub(super) fn store_value<S: ObjectStore + ?Sized>(store: &mut S, bytes: &[u8]) -> Result<Value> {
+    if bytes.len() > MAX_VALUE {
+        return Err(Error::Limit("bucket key/value"));
+    }
+    if bytes.len() <= INLINE {
+        return Ok(Value::Inline(bytes.to_vec()));
+    }
+    let length = V::Uint(bytes.len() as u64);
+    let reference = if bytes.len() <= VALUE_INLINE {
+        let fields = vec![length, V::Uint(0), V::Bytes(bytes.to_vec())];
+        record(store, "value", V::Array(fields), &[])?
+    } else {
+        let blob = store.put(7, 1, bytes, &[])?;
+        let fields = vec![length, V::Uint(1), V::Uint(0)];
+        record(store, "value", V::Array(fields), &[blob])?
+    };
+    Ok(Value::Blob {
+        length: bytes.len(),
+        reference,
+    })
+}
+pub(super) fn resolve<S: ObjectStore + ?Sized>(store: &S, value: Value) -> Result<Value> {
     match value {
-        Value::Inline(_) => Ok(value),
+        Value::Inline(_) | Value::Tombstone => Ok(value),
         Value::Blob { length, reference } => {
             let object = store.get_verified_shared(reference)?;
             Ok(resolve_view(&object, length)?.owned())
@@ -123,6 +156,7 @@ impl<'a> Cursor<'a> {
     fn value(&mut self, children: &[ObjectRef], used: &mut usize) -> Result<ValueView<'a>> {
         match self.byte()? {
             n @ 0..=128 => Ok(ValueView::Inline(self.take(n as usize)?)),
+            254 => Ok(ValueView::Tombstone),
             255 => {
                 let length = u32::from_le_bytes(self.take(4)?.try_into().unwrap()) as usize;
                 if !(INLINE + 1..=MAX_VALUE).contains(&length) {
@@ -146,6 +180,9 @@ fn encode_value(value: &Value, bytes: &mut Vec<u8>, children: &mut Vec<ObjectRef
             bytes.push(255);
             bytes.extend((*length as u32).to_le_bytes());
             children.push(*reference);
+        }
+        Value::Tombstone => {
+            bytes.push(254);
         }
     }
 }
@@ -314,49 +351,180 @@ impl Node {
         record(store, typ, V::Bytes(bytes), &children)
     }
 }
-// A split handles at most ROWS+1 entries. Each recursive branch reduces that
-// number, so this local construction has at most ROWS+1 stack frames.
-fn build<S: ObjectStore + ?Sized>(
+/// Changes in ascending order of their keys, each key once.
+type Edits = Vec<(Vec<u8>, Value)>;
+
+/// What one place of the trie holds before a merge.
+enum Place {
+    /// Nothing. `counted` says whether the edits for it are old entries of a
+    /// bucket that becomes a branch.
+    Empty {
+        counted: bool,
+    },
+    Stored(ObjectRef),
+    /// The lower part of a branch whose prefix is being split.
+    Open(Node),
+}
+/// A branch that waits for its children.
+struct Unfinished {
+    prefix: Vec<u8>,
+    terminal: Option<Value>,
+    edges: Vec<(u8, ObjectRef)>,
+    todo: std::collections::btree_map::IntoIter<u8, (Place, Edits)>,
+    label: u8,
+}
+enum Merged {
+    Written(ObjectRef),
+    Below(Unfinished),
+}
+fn shared_length(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).take_while(|(a, b)| a == b).count()
+}
+
+/// Merge edits into one place, down to its children.
+fn merge_node<S: ObjectStore + ?Sized>(
     store: &mut S,
-    entries: Vec<(Vec<u8>, Value)>,
-) -> Result<ObjectRef> {
-    let first = &entries.first().ok_or_else(|| bad("empty build"))?.0;
-    let last = &entries.last().unwrap().0;
-    let n = first.iter().zip(last).take_while(|(a, b)| a == b).count();
-    let prefix = first[..n].to_vec();
-    let key_bytes: usize = entries.iter().map(|(k, _)| k.len() - n).sum();
-    if entries.len() <= ROWS && key_bytes <= KEY_BYTES {
-        return Node::Bucket {
-            prefix,
-            rows: entries
+    place: Place,
+    edits: Edits,
+    inserted: &mut u64,
+) -> Result<Merged> {
+    let node = match place {
+        Place::Stored(reference) if edits.is_empty() => return Ok(Merged::Written(reference)),
+        Place::Open(node) if edits.is_empty() => return node.write(store).map(Merged::Written),
+        Place::Stored(reference) => Node::read(store, reference)?,
+        Place::Open(node) => node,
+        Place::Empty { counted } => {
+            if !counted {
+                *inserted += edits.len() as u64;
+            }
+            return build(store, edits);
+        }
+    };
+    let (prefix, mut terminal, edges) = match node {
+        Node::Bucket { prefix, rows } => {
+            let mut entries: BTreeMap<_, _> = rows
                 .into_iter()
-                .map(|(k, v)| (k[n..].to_vec(), v))
-                .collect(),
+                .map(|(suffix, value)| ([prefix.as_slice(), &suffix].concat(), value))
+                .collect();
+            for (key, value) in edits {
+                *inserted += u64::from(entries.insert(key, value).is_none());
+            }
+            return build(store, entries.into_iter().collect());
         }
-        .write(store);
-    }
-    let mut terminal = None;
-    let mut groups: BTreeMap<u8, Vec<(Vec<u8>, Value)>> = BTreeMap::new();
-    for (key, value) in entries {
-        if key.len() == n {
-            terminal = Some(value);
-        } else {
-            groups
-                .entry(key[n])
-                .or_default()
-                .push((key[n + 1..].to_vec(), value));
+        Node::Branch {
+            prefix,
+            terminal,
+            edges,
+        } => (prefix, terminal, edges),
+    };
+    // The keys are sorted, so the first and the last bound what all share.
+    let (first, last) = (&edits[0].0, &edits[edits.len() - 1].0);
+    let shared = shared_length(&prefix, first).min(shared_length(&prefix, last));
+    let mut todo = BTreeMap::new();
+    let prefix = if shared < prefix.len() {
+        let below = Node::Branch {
+            prefix: prefix[shared + 1..].to_vec(),
+            terminal: terminal.take(),
+            edges,
+        };
+        todo.insert(prefix[shared], (Place::Open(below), Edits::new()));
+        prefix[..shared].to_vec()
+    } else {
+        for (label, reference) in edges {
+            todo.insert(label, (Place::Stored(reference), Edits::new()));
+        }
+        prefix
+    };
+    for (key, value) in edits {
+        match key.get(prefix.len()) {
+            None => *inserted += u64::from(terminal.replace(value).is_none()),
+            Some(label) => todo
+                .entry(*label)
+                .or_insert_with(|| (Place::Empty { counted: false }, Edits::new()))
+                .1
+                .push((key[prefix.len() + 1..].to_vec(), value)),
         }
     }
-    let mut edges = Vec::with_capacity(groups.len());
-    for (label, entries) in groups {
-        edges.push((label, build(store, entries)?));
-    }
-    Node::Branch {
+    Ok(Merged::Below(Unfinished {
         prefix,
         terminal,
-        edges,
+        edges: Vec::with_capacity(todo.len()),
+        todo: todo.into_iter(),
+        label: 0,
+    }))
+}
+/// Entries become one bucket if they fit, and otherwise a branch. This depends on
+/// the entries only, so a map has the same trie however its edits were grouped.
+fn build<S: ObjectStore + ?Sized>(store: &mut S, entries: Edits) -> Result<Merged> {
+    let first = &entries.first().ok_or_else(|| bad("empty build"))?.0;
+    let shared = shared_length(first, &entries[entries.len() - 1].0);
+    let prefix = first[..shared].to_vec();
+    let key_bytes: usize = entries.iter().map(|(key, _)| key.len() - shared).sum();
+    if entries.len() <= ROWS && key_bytes <= KEY_BYTES {
+        let rows = entries
+            .into_iter()
+            .map(|(key, value)| (key[shared..].to_vec(), value))
+            .collect();
+        return Node::Bucket { prefix, rows }
+            .write(store)
+            .map(Merged::Written);
     }
-    .write(store)
+    let mut terminal = None;
+    let mut todo = BTreeMap::new();
+    for (key, value) in entries {
+        match key.get(shared) {
+            None => terminal = Some(value),
+            Some(label) => todo
+                .entry(*label)
+                .or_insert_with(|| (Place::Empty { counted: true }, Edits::new()))
+                .1
+                .push((key[shared + 1..].to_vec(), value)),
+        }
+    }
+    Ok(Merged::Below(Unfinished {
+        prefix,
+        terminal,
+        edges: Vec::with_capacity(todo.len()),
+        todo: todo.into_iter(),
+        label: 0,
+    }))
+}
+/// Merge edits below one place. Each touched node is written once, after its
+/// children. Keys can nest thousands of levels, so this does not recurse.
+fn merge<S: ObjectStore + ?Sized>(
+    store: &mut S,
+    place: Place,
+    edits: Edits,
+) -> Result<(ObjectRef, u64)> {
+    let mut inserted = 0;
+    let mut stack: Vec<Unfinished> = Vec::new();
+    let mut merged = merge_node(store, place, edits, &mut inserted)?;
+    loop {
+        merged = match merged {
+            Merged::Below(mut node) => match node.todo.next() {
+                Some((label, (place, edits))) => {
+                    node.label = label;
+                    stack.push(node);
+                    merge_node(store, place, edits, &mut inserted)?
+                }
+                None => Merged::Written(
+                    Node::Branch {
+                        prefix: node.prefix,
+                        terminal: node.terminal,
+                        edges: node.edges,
+                    }
+                    .write(store)?,
+                ),
+            },
+            Merged::Written(reference) => match stack.pop() {
+                Some(mut node) => {
+                    node.edges.push((node.label, reference));
+                    Merged::Below(node)
+                }
+                None => return Ok((reference, inserted)),
+            },
+        };
+    }
 }
 #[derive(Clone, Default)]
 pub struct BucketTrie {
@@ -376,149 +544,63 @@ impl BucketTrie {
         key: &[u8],
         bytes: &[u8],
     ) -> Result<()> {
-        self.set_checked(store, key, bytes, |_| Ok(()))
-    }
-    pub(super) fn set_checked<S: ObjectStore + ?Sized>(
-        &mut self,
-        store: &mut S,
-        key: &[u8],
-        bytes: &[u8],
-        check: impl FnOnce(Option<usize>) -> Result<()>,
-    ) -> Result<()> {
-        if key.len() > MAX_KEY || bytes.len() > MAX_VALUE {
+        if key.len() > MAX_KEY {
             return Err(Error::Limit("bucket key/value"));
         }
-        let value = if bytes.len() <= INLINE {
-            Value::Inline(bytes.to_vec())
-        } else {
-            let descriptor = if bytes.len() <= VALUE_INLINE {
-                record(
-                    store,
-                    "value",
-                    V::Array(vec![
-                        V::Uint(bytes.len() as u64),
-                        V::Uint(0),
-                        V::Bytes(bytes.to_vec()),
-                    ]),
-                    &[],
-                )?
-            } else {
-                let blob = store.put(7, 1, bytes, &[])?;
-                record(
-                    store,
-                    "value",
-                    V::Array(vec![V::Uint(bytes.len() as u64), V::Uint(1), V::Uint(0)]),
-                    &[blob],
-                )?
-            };
-            Value::Blob {
-                length: bytes.len(),
-                reference: descriptor,
-            }
-        };
-        let mut remaining = key;
-        let mut next = self.root;
-        let mut path = Vec::new();
-        let mut inserted = true;
-        let mut previous = None;
-        let mut replacement = loop {
-            let Some(reference) = next else {
-                break build(store, vec![(remaining.to_vec(), value)])?;
-            };
-            match Node::read(store, reference)? {
-                Node::Bucket { prefix, rows } => {
-                    let mut entries: BTreeMap<_, _> = rows
-                        .into_iter()
-                        .map(|(suffix, v)| {
-                            let mut k = prefix.clone();
-                            k.extend(suffix);
-                            (k, v)
-                        })
-                        .collect();
-                    previous = entries.insert(remaining.to_vec(), value).map(|v| v.len());
-                    inserted = previous.is_none();
-                    break build(store, entries.into_iter().collect())?;
-                }
-                Node::Branch {
-                    mut prefix,
-                    mut terminal,
-                    mut edges,
-                } => {
-                    let common = prefix
-                        .iter()
-                        .zip(remaining)
-                        .take_while(|(a, b)| a == b)
-                        .count();
-                    if common < prefix.len() {
-                        let shared = prefix[..common].to_vec();
-                        let label = prefix[common];
-                        prefix.drain(..common + 1);
-                        let old = Node::Branch {
-                            prefix,
-                            terminal,
-                            edges,
-                        }
-                        .write(store)?;
-                        let mut edges = vec![(label, old)];
-                        let terminal = if common == remaining.len() {
-                            Some(value)
-                        } else {
-                            let new =
-                                build(store, vec![(remaining[common + 1..].to_vec(), value)])?;
-                            edges.push((remaining[common], new));
-                            edges.sort_unstable_by_key(|(b, _)| *b);
-                            None
-                        };
-                        break Node::Branch {
-                            prefix: shared,
-                            terminal,
-                            edges,
-                        }
-                        .write(store)?;
-                    }
-                    remaining = &remaining[common..];
-                    if remaining.is_empty() {
-                        previous = terminal.replace(value).map(|v| v.len());
-                        inserted = previous.is_none();
-                        break Node::Branch {
-                            prefix,
-                            terminal,
-                            edges,
-                        }
-                        .write(store)?;
-                    }
-                    let label = remaining[0];
-                    remaining = &remaining[1..];
-                    next = edges
-                        .binary_search_by_key(&label, |(b, _)| *b)
-                        .ok()
-                        .map(|i| edges[i].1);
-                    path.push((prefix, terminal, std::mem::take(&mut edges), label));
-                }
-            }
-        };
-        for (prefix, terminal, mut edges, label) in path.into_iter().rev() {
-            match edges.binary_search_by_key(&label, |(b, _)| *b) {
-                Ok(i) => edges[i].1 = replacement,
-                Err(i) => edges.insert(i, (label, replacement)),
-            }
-            replacement = Node::Branch {
-                prefix,
-                terminal,
-                edges,
-            }
-            .write(store)?;
+        let value = store_value(store, bytes)?;
+        self.apply(store, vec![(key.to_vec(), value)])
+    }
+    /// Merge sorted, unique changes. The root changes only if all of it succeeds.
+    pub(super) fn apply<S: ObjectStore + ?Sized>(
+        &mut self,
+        store: &mut S,
+        edits: Edits,
+    ) -> Result<()> {
+        if edits.is_empty() {
+            return Ok(());
         }
-        if inserted && self.len >= VISITS as u64 {
+        let place = match self.root {
+            Some(root) => Place::Stored(root),
+            None => Place::Empty { counted: false },
+        };
+        let (root, inserted) = merge(store, place, edits)?;
+        let len = self.len + inserted;
+        if len > VISITS as u64 {
             return Err(Error::Limit("bucket entries"));
         }
-        check(previous)?;
-        self.root = Some(replacement);
-        self.len += u64::from(inserted);
+        *self = Self {
+            root: Some(root),
+            len,
+        };
         Ok(())
     }
-    /// Route misses are authoritative only after full owning verification.
-    pub fn get<S: ObjectStore + ?Sized>(&self, store: &S, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    /// Look up one key in the delta trie. Returns `None` if absent from the
+    /// delta, `Some(None)` if shadowed by a tombstone, or `Some(Some(bytes))`
+    /// if present with a live value.
+    pub(super) fn get_entry<S: ObjectStore + ?Sized>(
+        &self,
+        store: &S,
+        key: &[u8],
+    ) -> Result<Option<Option<Vec<u8>>>> {
+        self.find(store, key, |value| value.read_optional(store))
+    }
+    /// The length of the value of a key, zero for a tombstone, and whether it is
+    /// one. The value itself is not read.
+    pub(super) fn entry_length<S: ObjectStore + ?Sized>(
+        &self,
+        store: &S,
+        key: &[u8],
+    ) -> Result<Option<(usize, bool)>> {
+        self.find(store, key, |value| {
+            Ok((value.len(), matches!(value, ValueView::Tombstone)))
+        })
+    }
+    fn find<S: ObjectStore + ?Sized, T>(
+        &self,
+        store: &S,
+        key: &[u8],
+        read: impl FnOnce(ValueView<'_>) -> Result<T>,
+    ) -> Result<Option<T>> {
         if key.len() > MAX_KEY {
             return Err(Error::Limit("bucket key"));
         }
@@ -537,7 +619,7 @@ impl BucketTrie {
                     return rows
                         .binary_search_by_key(&suffix, |(k, _)| *k)
                         .ok()
-                        .map(|i| rows[i].1.read(store))
+                        .map(|i| read(rows[i].1))
                         .transpose();
                 }
                 View::Branch {
@@ -548,20 +630,39 @@ impl BucketTrie {
                     let Some(rest) = remaining.strip_prefix(prefix) else {
                         return Ok(None);
                     };
+                    let Some((label, rest)) = rest.split_first() else {
+                        return terminal.map(read).transpose();
+                    };
                     remaining = rest;
-                    if remaining.is_empty() {
-                        return terminal.map(|v| v.read(store)).transpose();
-                    }
-                    let label = remaining[0];
-                    remaining = &remaining[1..];
                     next = edges
-                        .binary_search_by_key(&label, |(b, _)| *b)
+                        .binary_search_by_key(label, |(b, _)| *b)
                         .ok()
                         .map(|i| edges[i].1);
                 }
             }
         }
         Err(Error::Limit("bucket depth"))
+    }
+    /// Route misses are authoritative only after full owning verification.
+    pub fn get<S: ObjectStore + ?Sized>(&self, store: &S, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        Ok(self.get_entry(store, key)?.flatten())
+    }
+    /// Create a streaming ascending-order cursor over all entries (including
+    /// tombstones) in this trie without materializing the full map in memory.
+    pub(super) fn cursor<'a, S: ObjectStore + ?Sized>(&self, store: &'a S) -> DeltaCursor<'a, S> {
+        let mut stack = Vec::new();
+        if let Some(root) = self.root {
+            stack.push(CursorFrame::Node {
+                reference: root,
+                prefix: Vec::new(),
+            });
+        }
+        DeltaCursor {
+            store,
+            stack,
+            visits: 0,
+            queued: 0,
+        }
     }
     pub fn profile_root<S: ObjectStore + ?Sized>(&self, store: &mut S) -> Result<ObjectRef> {
         record(
@@ -683,10 +784,205 @@ impl BucketTrie {
         }
         Ok(output)
     }
+
+    /// Validate the entire delta trie and its value descriptors under a caller
+    /// [`resources::Budget`], returning `(entry_count, total_key_and_value_bytes)`
+    /// without materializing all entries in memory.
+    pub(super) fn validate_with_budget<S: ObjectStore + ?Sized>(
+        &self,
+        store: &S,
+        budget: &mut resources::Budget,
+    ) -> Result<(u64, u64)> {
+        let Some(root) = self.root else {
+            if self.len != 0 {
+                return Err(bad("entry count"));
+            }
+            return Ok((0, 0));
+        };
+        let mut stack = vec![(root, Vec::new())];
+        let mut count = 0u64;
+        let mut total_bytes = 0u64;
+        let mut visits = 0usize;
+        let mut queued = 0usize;
+        let mut prev_key: Option<Vec<u8>> = None;
+        let mut check_entry =
+            |key: Vec<u8>, value: Value, budget: &mut resources::Budget| -> Result<()> {
+                if !super::key_valid(&key) {
+                    return Err(bad("delta key"));
+                }
+                if prev_key.as_ref().is_some_and(|prev| *prev >= key) {
+                    return Err(bad("unordered or duplicate delta key"));
+                }
+                let resolved = match value {
+                    Value::Inline(_) | Value::Tombstone => value,
+                    Value::Blob { length, reference } => {
+                        budget.edge()?;
+                        let object = budget.get(store, reference)?;
+                        resolve_view(&object, length)?.owned()
+                    }
+                };
+                let entry_bytes = (key.len() + resolved.len()) as u64;
+                budget.entry(resolved.len() as u64)?;
+                count = count
+                    .checked_add(1)
+                    .ok_or(Error::Limit("bucket entry count"))?;
+                total_bytes = total_bytes
+                    .checked_add(entry_bytes)
+                    .ok_or(Error::Limit("live map bytes"))?;
+                prev_key = Some(key);
+                Ok(())
+            };
+        while let Some((reference, mut key)) = stack.pop() {
+            queued = queued.saturating_sub(key.len());
+            visits += 1;
+            if visits > VISITS {
+                return Err(Error::Limit("bucket visits"));
+            }
+            budget.edge()?;
+            let object = budget.get(store, reference)?;
+            let node = View::parse(&object)?.owned();
+            match node {
+                Node::Bucket { prefix, rows } => {
+                    key.extend(prefix);
+                    for (suffix, value) in rows {
+                        let mut k = key.clone();
+                        k.extend(suffix);
+                        check_entry(k, value, budget)?;
+                    }
+                }
+                Node::Branch {
+                    prefix,
+                    terminal,
+                    edges,
+                } => {
+                    key.extend(prefix);
+                    if key.len() > MAX_KEY {
+                        return Err(Error::Limit("bucket key"));
+                    }
+                    if let Some(value) = terminal {
+                        check_entry(key.clone(), value, budget)?;
+                    }
+                    for (label, r) in edges.into_iter().rev() {
+                        let mut k = key.clone();
+                        k.push(label);
+                        if k.len() > MAX_KEY {
+                            return Err(Error::Limit("bucket key"));
+                        }
+                        queued += k.len();
+                        stack.push((r, k));
+                    }
+                    if queued > 32 * 1024 * 1024 || queued > budget.limits.max_memory_bytes {
+                        return Err(Error::Limit("bucket queued keys"));
+                    }
+                }
+            }
+            budget.time()?;
+        }
+        if count != self.len {
+            return Err(bad("entry count"));
+        }
+        Ok((count, total_bytes))
+    }
     pub fn verify<S: ObjectStore + ?Sized>(&self, store: &S) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
-        self.verified_entries(store)?
-            .into_iter()
-            .map(|(k, v)| Ok((k, v.read(store)?)))
-            .collect()
+        let mut out = BTreeMap::new();
+        for (k, v) in self.verified_entries(store)? {
+            if !v.is_tombstone() {
+                out.insert(k, v.read(store)?);
+            }
+        }
+        Ok(out)
+    }
+}
+
+enum CursorFrame {
+    Node {
+        reference: ObjectRef,
+        prefix: Vec<u8>,
+    },
+    Entry {
+        key: Vec<u8>,
+        value: Value,
+    },
+}
+
+pub(super) struct DeltaCursor<'a, S: ObjectStore + ?Sized> {
+    store: &'a S,
+    stack: Vec<CursorFrame>,
+    visits: usize,
+    queued: usize,
+}
+
+impl<S: ObjectStore + ?Sized> DeltaCursor<'_, S> {
+    /// Yield the next `(key, resolved_value)` in strict ascending key order.
+    pub(super) fn next_entry(&mut self) -> Result<Option<(Vec<u8>, Value)>> {
+        while let Some(frame) = self.stack.pop() {
+            match frame {
+                CursorFrame::Entry { key, value } => {
+                    self.queued = self.queued.saturating_sub(key.len());
+                    if key.len() > MAX_KEY {
+                        return Err(Error::Limit("bucket key"));
+                    }
+                    let resolved = resolve(self.store, value)?;
+                    return Ok(Some((key, resolved)));
+                }
+                CursorFrame::Node {
+                    reference,
+                    mut prefix,
+                } => {
+                    self.queued = self.queued.saturating_sub(prefix.len());
+                    self.visits += 1;
+                    if self.visits > VISITS {
+                        return Err(Error::Limit("bucket visits"));
+                    }
+                    match Node::read(self.store, reference)? {
+                        Node::Bucket {
+                            prefix: node_prefix,
+                            rows,
+                        } => {
+                            prefix.extend(node_prefix);
+                            for (suffix, value) in rows.into_iter().rev() {
+                                let mut key = prefix.clone();
+                                key.extend(suffix);
+                                if key.len() > MAX_KEY {
+                                    return Err(Error::Limit("bucket key"));
+                                }
+                                self.queued += key.len();
+                                self.stack.push(CursorFrame::Entry { key, value });
+                            }
+                        }
+                        Node::Branch {
+                            prefix: node_prefix,
+                            terminal,
+                            edges,
+                        } => {
+                            prefix.extend(node_prefix);
+                            if prefix.len() > MAX_KEY {
+                                return Err(Error::Limit("bucket key"));
+                            }
+                            for (label, child) in edges.into_iter().rev() {
+                                let mut next_prefix = prefix.clone();
+                                next_prefix.push(label);
+                                if next_prefix.len() > MAX_KEY {
+                                    return Err(Error::Limit("bucket key"));
+                                }
+                                self.queued += next_prefix.len();
+                                self.stack.push(CursorFrame::Node {
+                                    reference: child,
+                                    prefix: next_prefix,
+                                });
+                            }
+                            if let Some(value) = terminal {
+                                self.queued += prefix.len();
+                                self.stack.push(CursorFrame::Entry { key: prefix, value });
+                            }
+                        }
+                    }
+                    if self.queued > 32 * 1024 * 1024 {
+                        return Err(Error::Limit("bucket queued keys"));
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 }

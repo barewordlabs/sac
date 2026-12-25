@@ -4,8 +4,16 @@ use crate::v1::validate_core_object;
 /// An incremental batch is deliberately small: callers flush between batches.
 const MAX_FILE_BATCH: usize = 512;
 type Edit = (ResourcePath, u64, ObjectRef, Value);
-type FileEdit = (ResourcePath, u64, FileData, Value);
-type Pages = Vec<(Vec<u8>, ObjectRef)>;
+/// The file that an edit leaves at its path.
+struct FileValue {
+    length: u64,
+    data: FileData,
+    metadata: Value,
+}
+/// `None` removes the file or link. That nothing is there is no error.
+type FileEdit = (ResourcePath, Option<FileValue>);
+type Page = (Vec<u8>, ObjectRef);
+type Pages = Vec<Page>;
 
 // Metadata can encode compactly while owning many Value slots. Account those
 // capacities before cloning a batch; serialized byte counts alone cannot bound
@@ -66,15 +74,13 @@ impl<S: ObjectStore + ?Sized> ArchiveBuilder<'_, S> {
     /// the append-only store, just like the other incremental editing methods.
     pub fn set_extent_files_batch(&mut self, edits: &[Edit]) -> Result<()> {
         self.apply_file_batch(edits.iter().map(|(path, length, root, metadata)| {
-            (
-                path,
-                FileContents::Extents {
-                    length: *length,
-                    root: *root,
-                },
-                metadata,
-            )
+            let contents = FileContents::Extents {
+                length: *length,
+                root: *root,
+            };
+            (path, Some((contents, metadata)))
         }))
+        .map(drop)
     }
 
     /// Apply at most 512 sorted, unique file replacements, mixing inline data
@@ -90,14 +96,27 @@ impl<S: ObjectStore + ?Sized> ArchiveBuilder<'_, S> {
         self.apply_file_batch(
             edits
                 .iter()
-                .map(|(path, contents, metadata)| (path, *contents, metadata)),
+                .map(|(path, contents, metadata)| (path, Some((*contents, metadata)))),
         )
+        .map(drop)
     }
 
-    fn apply_file_batch<'e>(
+    /// Remove at most 512 files or links together, and return how many there
+    /// were. Paths have the order and the limits of `set_files_batch`; a path
+    /// that names nothing is skipped. A directory stays, also when it becomes
+    /// empty, and naming one is an error.
+    ///
+    /// Each touched directory page is written at most once. Pages that become
+    /// empty leave the tree, and one that keeps few entries joins its neighbor.
+    pub fn remove_files_batch(&mut self, paths: &[ResourcePath]) -> Result<u64> {
+        self.apply_file_batch(paths.iter().map(|path| (path, None)))
+    }
+
+    /// Returns the number of removed entries.
+    pub(crate) fn apply_file_batch<'e>(
         &mut self,
-        edits: impl ExactSizeIterator<Item = (&'e ResourcePath, FileContents<'e>, &'e Value)>,
-    ) -> Result<()> {
+        edits: impl ExactSizeIterator<Item = (&'e ResourcePath, Option<(FileContents<'e>, &'e Value)>)>,
+    ) -> Result<u64> {
         #[cfg(feature = "native")]
         if self.bulk.is_some() {
             return Err(Error::Unsupported(
@@ -108,7 +127,7 @@ impl<S: ObjectStore + ?Sized> ArchiveBuilder<'_, S> {
             return Err(Error::Limit("file batch entries"));
         }
         if edits.len() == 0 {
-            return Ok(());
+            return Ok(0);
         }
         let mut budget = Budget::new(self.limits.clone());
         budget.directory_write_limit = self.page_limit;
@@ -117,7 +136,22 @@ impl<S: ObjectStore + ?Sized> ArchiveBuilder<'_, S> {
         let mut next_entries = self.entries;
         let mut next_logical = self.logical;
         let mut previous: Option<&ResourcePath> = None;
-        for (path, contents, metadata) in edits {
+        for (path, file) in edits {
+            validate_path(path, &self.limits)?;
+            if previous.is_some_and(|prior| prior >= path || path.starts_with(prior)) {
+                return Err(corrupt(
+                    "file batch paths must be sorted, unique and nonoverlapping",
+                ));
+            }
+            previous = Some(path);
+            let Some((contents, metadata)) = file else {
+                retained = retained
+                    .checked_add(path.iter().map(|p| p.len() + 32).sum::<usize>())
+                    .ok_or(Error::Limit("resident memory"))?;
+                budget.memory(retained)?;
+                prepared.push((path.clone(), None));
+                continue;
+            };
             let length = match contents {
                 FileContents::Inline(bytes) => {
                     if bytes.len() > INLINE_LIMIT {
@@ -132,13 +166,6 @@ impl<S: ObjectStore + ?Sized> ArchiveBuilder<'_, S> {
                     length
                 }
             };
-            validate_path(path, &self.limits)?;
-            if previous.is_some_and(|prior| prior >= path || path.starts_with(prior)) {
-                return Err(corrupt(
-                    "file batch paths must be sorted, unique and nonoverlapping",
-                ));
-            }
-            previous = Some(path);
             next_entries = next_entries
                 .checked_add(1)
                 .ok_or(Error::Limit("input entries"))?;
@@ -209,19 +236,46 @@ impl<S: ObjectStore + ?Sized> ArchiveBuilder<'_, S> {
                 .and_then(|n| n.checked_add(path.iter().map(|p| p.len() + 32).sum::<usize>()))
                 .ok_or(Error::Limit("resident memory"))?;
             budget.memory(retained)?;
-            prepared.push((path.clone(), length, data, metadata.clone()));
+            prepared.push((
+                path.clone(),
+                Some(FileValue {
+                    length,
+                    data,
+                    metadata: metadata.clone(),
+                }),
+            ));
         }
-        let root = batch_directory(self.store, self.root, &prepared, 0, &mut budget, retained)?;
-        self.root = Some(root);
+        let removed = self.commit_batch(&prepared, &mut budget, retained)?;
         self.entries = next_entries;
         self.logical = next_logical;
-        Ok(())
+        Ok(removed)
     }
 
-    /// Flat, sorted file replacements for the native memtable. Build file
-    /// descriptors first, then rewrite each touched directory page once.
+    fn commit_batch(
+        &mut self,
+        edits: &[FileEdit],
+        budget: &mut Budget,
+        retained: usize,
+    ) -> Result<u64> {
+        if self.root.is_none() && edits.iter().all(|(_, file)| file.is_none()) {
+            return Ok(0);
+        }
+        let mut batch = Batch {
+            store: &mut *self.store,
+            budget,
+            removed: 0,
+        };
+        let root = batch.directory(self.root, edits, 0, retained)?;
+        let removed = batch.removed;
+        self.root = Some(root);
+        Ok(removed)
+    }
+
+    /// Flat, sorted file replacements and removals (`None`) for the native
+    /// memtable. Build file descriptors first, then rewrite each touched
+    /// directory page once.
     #[cfg(feature = "native")]
-    pub(crate) fn set_root_files_batch(&mut self, edits: &[(&[u8], &[u8])]) -> Result<()> {
+    pub(crate) fn edit_root_files_batch(&mut self, edits: &[(&[u8], Option<&[u8]>)]) -> Result<()> {
         if edits.is_empty() {
             return Ok(());
         }
@@ -232,9 +286,10 @@ impl<S: ObjectStore + ?Sized> ArchiveBuilder<'_, S> {
         budget.directory_write_limit = self.page_limit;
         let mut retained = 0usize;
         let mut logical = self.logical;
+        let puts = edits.iter().filter(|(_, bytes)| bytes.is_some()).count();
         let entries = self
             .entries
-            .checked_add(edits.len() as u64)
+            .checked_add(puts as u64)
             .ok_or(Error::Limit("input entries"))?;
         if entries > self.limits.max_entries {
             return Err(Error::Limit("input entries"));
@@ -244,42 +299,47 @@ impl<S: ObjectStore + ?Sized> ArchiveBuilder<'_, S> {
             if i > 0 && edits[i - 1].0 >= *name {
                 return Err(corrupt("file batch keys must be sorted and unique"));
             }
-            if bytes.len() as u64 > self.limits.max_file_bytes {
+            let length = bytes.map_or(0, <[u8]>::len);
+            if length as u64 > self.limits.max_file_bytes {
                 return Err(Error::Limit("file bytes"));
             }
             logical = logical
-                .checked_add(bytes.len() as u64)
+                .checked_add(length as u64)
                 .ok_or(Error::Limit("logical input bytes"))?;
             if logical > self.limits.max_logical_bytes {
                 return Err(Error::Limit("logical input bytes"));
             }
             retained = retained
-                .checked_add(bytes.len().saturating_mul(4))
+                .checked_add(length.saturating_mul(4))
                 .and_then(|n| n.checked_add(name.len().saturating_mul(4)))
-                .and_then(|n| n.checked_add(2048))
+                .and_then(|n| n.checked_add(if bytes.is_some() { 2048 } else { 128 }))
                 .ok_or(Error::Limit("file batch memory"))?;
             budget.memory(retained)?;
         }
         let mut prepared = Vec::with_capacity(edits.len());
         for (name, bytes) in edits {
-            let data = if bytes.len() <= self.inline_limit() {
-                FileData::Inline(bytes.to_vec())
-            } else {
-                let mut extents = ExtentAccumulator::new();
-                for chunk in bytes.chunks(self.chunk_size) {
-                    extents.push_data(self.store, chunk)?;
+            let file = match bytes {
+                None => None,
+                Some(bytes) => {
+                    let data = if bytes.len() <= self.inline_limit() {
+                        FileData::Inline(bytes.to_vec())
+                    } else {
+                        let mut extents = ExtentAccumulator::new();
+                        for chunk in bytes.chunks(self.chunk_size) {
+                            extents.push_data(self.store, chunk)?;
+                        }
+                        FileData::Extents(extents.finish(self.store)?.unwrap())
+                    };
+                    Some(FileValue {
+                        length: bytes.len() as u64,
+                        data,
+                        metadata: empty_metadata(),
+                    })
                 }
-                FileData::Extents(extents.finish(self.store)?.unwrap())
             };
-            prepared.push((
-                vec![name.to_vec()],
-                bytes.len() as u64,
-                data,
-                empty_metadata(),
-            ));
+            prepared.push((vec![name.to_vec()], file));
         }
-        let root = batch_directory(self.store, self.root, &prepared, 0, &mut budget, retained)?;
-        self.root = Some(root);
+        self.commit_batch(&prepared, &mut budget, retained)?;
         self.entries = entries;
         self.logical = logical;
         Ok(())
@@ -302,121 +362,222 @@ fn batch_get<S: ObjectStore + ?Sized>(
     result
 }
 
-fn batch_directory<S: ObjectStore + ?Sized>(
-    store: &mut S,
-    root: Option<ObjectRef>,
-    edits: &[FileEdit],
-    at: usize,
-    budget: &mut Budget,
-    retained: usize,
-) -> Result<ObjectRef> {
-    budget.depth(at)?;
-    let (mut height, mut pages) =
-        batch_page(store, root, edits, at, None, None, None, budget, retained)?;
-    while pages.len() > 1 {
-        height = height
-            .checked_add(1)
-            .ok_or(Error::Limit("directory tree height"))?;
-        pages = emit_branches(store, height, &pages, budget, None)?;
-    }
-    Ok(pages
-        .pop()
-        .ok_or_else(|| corrupt("empty file batch result"))?
-        .1)
+/// A subtree after a batch: pages of one height in key order.
+///
+/// Removals can leave no page at all, or a single page that is lower than the
+/// subtree was, because a branch needs two children. Several pages always have
+/// the height that the subtree had.
+struct Forest {
+    height: u64,
+    pages: Pages,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn batch_page<S: ObjectStore + ?Sized>(
-    store: &mut S,
-    root: Option<ObjectRef>,
-    edits: &[FileEdit],
-    at: usize,
-    expected: Option<u64>,
-    lower: Option<&[u8]>,
-    upper: Option<&[u8]>,
-    budget: &mut Budget,
-    retained: usize,
-) -> Result<(u64, Pages)> {
-    budget.edge()?;
-    let mut decoded = None;
-    if let Some(root) = root {
-        budget.memory(retained)?;
-        let previous = budget.resident_overhead;
-        budget.resident_overhead = previous
+/// The bounds that the parent of a page declares.
+#[derive(Clone, Copy, Default)]
+struct Bounds<'a> {
+    height: Option<u64>,
+    lower: Option<&'a [u8]>,
+    upper: Option<&'a [u8]>,
+}
+
+/// A changed leaf that is not written yet, so that it can join a neighbor.
+struct OpenLeaf {
+    entries: Vec<Entry>,
+    source: Option<ObjectRef>,
+    limit: usize,
+    /// Whether it lost entries. Other leaves never join, because an edit that
+    /// only sets files gives the same pages as one edit after the other.
+    shrunk: bool,
+}
+impl OpenLeaf {
+    fn size(&self) -> usize {
+        let (value, children) = encode_leaf(&self.entries);
+        canonical_size(&value, &children)
+    }
+    fn sparse(&self) -> bool {
+        self.shrunk && self.entries.len() < DIRECTORY_WRITE_ROWS / 4 && self.size() < self.limit / 4
+    }
+    /// Take the entries of the next leaf if both fill at most three quarters of
+    /// one page, which leaves room for later insertions.
+    fn absorb(&mut self, next: &mut Self) -> bool {
+        if self.entries.len() + next.entries.len() > DIRECTORY_WRITE_ROWS / 4 * 3
+            || self.size() + next.size() > self.limit.min(next.limit) / 4 * 3
+        {
+            return false;
+        }
+        self.entries.append(&mut next.entries);
+        self.source = self.source.or(next.source);
+        self.shrunk = true;
+        true
+    }
+}
+
+/// One batch on a persistent directory tree.
+struct Batch<'a, S: ?Sized> {
+    store: &'a mut S,
+    budget: &'a mut Budget,
+    removed: u64,
+}
+
+impl<S: ObjectStore + ?Sized> Batch<'_, S> {
+    fn directory(
+        &mut self,
+        root: Option<ObjectRef>,
+        edits: &[FileEdit],
+        at: usize,
+        retained: usize,
+    ) -> Result<ObjectRef> {
+        self.budget.depth(at)?;
+        let Forest {
+            mut height,
+            mut pages,
+        } = self.page(root, edits, at, Bounds::default(), retained)?;
+        while pages.len() > 1 {
+            height = height
+                .checked_add(1)
+                .ok_or(Error::Limit("directory tree height"))?;
+            pages = emit_branches(self.store, height, &pages, self.budget, None)?;
+        }
+        match pages.pop() {
+            Some((_, reference)) => Ok(reference),
+            None => Ok(store_leaf(self.store, &[])?.1),
+        }
+    }
+
+    /// Authenticate one page. Returns its size too, which is what the operation
+    /// retains of it.
+    fn read(&mut self, root: ObjectRef, retained: usize) -> Result<(DirectoryNode, usize)> {
+        self.budget.edge()?;
+        self.budget.memory(retained)?;
+        let previous = self.budget.resident_overhead;
+        self.budget.resident_overhead = previous
             .checked_add(retained)
             .ok_or(Error::Limit("resident memory"))?;
-        let result = budget.visit(store, root, &mut |object| {
+        let mut decoded = None;
+        let result = self.budget.visit(self.store, root, &mut |object| {
             decoded = Some((directory_view(object)?, object.canonical_len()));
             Ok(())
         });
-        budget.resident_overhead = previous;
+        self.budget.resident_overhead = previous;
         result?;
+        decoded.ok_or_else(|| corrupt("directory page was not visited"))
     }
-    let (node, object_len) = decoded.unwrap_or((DirectoryNode::Leaf(Vec::new()), 0));
-    let retained = retained
-        .checked_add(object_len.saturating_mul(3))
-        .ok_or(Error::Limit("resident memory"))?;
-    budget.memory(retained)?;
-    match node {
-        DirectoryNode::Leaf(mut entries) => {
-            let write_limit = if object_len > budget.directory_write_limit {
-                leaf_write_limit(&entries, budget.directory_write_limit)
-            } else {
-                budget.directory_write_limit
-            };
-            if expected.is_some_and(|h| h != 0) {
-                return Err(corrupt("directory height mismatch"));
+
+    fn retain(&self, retained: usize, size: usize) -> Result<usize> {
+        let retained = retained
+            .checked_add(size.saturating_mul(3))
+            .ok_or(Error::Limit("resident memory"))?;
+        self.budget.memory(retained)?;
+        Ok(retained)
+    }
+
+    fn page(
+        &mut self,
+        root: Option<ObjectRef>,
+        edits: &[FileEdit],
+        at: usize,
+        bounds: Bounds<'_>,
+        retained: usize,
+    ) -> Result<Forest> {
+        let (node, size) = match root {
+            Some(root) => self.read(root, retained)?,
+            None => {
+                self.budget.edge()?;
+                (DirectoryNode::Leaf(Vec::new()), 0)
             }
-            check_interval(&entries, lower, upper)?;
-            let mut start = 0;
-            while start < edits.len() {
-                let name = &edits[start].0[at];
-                let mut end = start + 1;
-                while end < edits.len() && edits[end].0[at] == *name {
-                    end += 1;
-                }
-                let found = entries.binary_search_by(|e| e.name.cmp(name));
-                let entry = if edits[start].0.len() == at + 1 {
-                    let (_, length, data, metadata) = &edits[start];
-                    Entry {
-                        name: name.clone(),
-                        metadata: metadata.clone(),
-                        data: EntryData::File {
-                            length: *length,
-                            data: data.clone(),
-                        },
-                    }
-                } else {
-                    let (child, metadata) = match found {
-                        Ok(i) => match entries[i].data {
-                            EntryData::Directory(r) => {
-                                budget.check_reference(root.unwrap(), r)?;
-                                (Some(r), entries[i].metadata.clone())
-                            }
-                            _ => return Err(corrupt("path parent is not a directory")),
-                        },
-                        Err(_) => (None, empty_metadata()),
-                    };
-                    let child = batch_directory(
-                        store,
-                        child,
-                        &edits[start..end],
-                        at + 1,
-                        budget,
-                        retained,
-                    )?;
-                    Entry {
-                        name: name.clone(),
-                        metadata,
-                        data: EntryData::Directory(child),
-                    }
+        };
+        let retained = self.retain(retained, size)?;
+        match node {
+            DirectoryNode::Leaf(entries) => {
+                check_leaf(&entries, bounds)?;
+                let last = entries.last().map_or_else(Vec::new, |e| e.name.clone());
+                let pages = match self.leaf(root, entries, size, edits, at, retained)? {
+                    Some(leaf) => self.emit(leaf)?,
+                    None => root.map(|root| (last, root)).into_iter().collect(),
                 };
-                match found {
-                    Ok(i) => entries[i] = entry,
-                    Err(i) => entries.insert(i, entry),
-                }
-                start = end;
+                Ok(Forest { height: 0, pages })
             }
+            DirectoryNode::Branch { height, fences } => {
+                let root = root.ok_or_else(|| corrupt("directory branch without a page"))?;
+                check_branch(height, &fences, bounds)?;
+                if height == 1 {
+                    self.leaves(root, &fences, edits, at, bounds, retained)
+                } else {
+                    self.branches(root, height, &fences, edits, at, bounds, retained)
+                }
+            }
+        }
+    }
+
+    /// Apply edits to the entries of one leaf. `None` means that they change
+    /// nothing in it.
+    fn leaf(
+        &mut self,
+        root: Option<ObjectRef>,
+        mut entries: Vec<Entry>,
+        size: usize,
+        edits: &[FileEdit],
+        at: usize,
+        retained: usize,
+    ) -> Result<Option<OpenLeaf>> {
+        let limit = if size > self.budget.directory_write_limit {
+            leaf_write_limit(&entries, self.budget.directory_write_limit)
+        } else {
+            self.budget.directory_write_limit
+        };
+        let mut shrunk = false;
+        for group in edits.chunk_by(|a, b| a.0[at] == b.0[at]) {
+            let (path, file) = &group[0];
+            let name = &path[at];
+            let found = entries.binary_search_by(|e| e.name.cmp(name));
+            let entry = if path.len() == at + 1 {
+                match (file, found) {
+                    (Some(file), _) => Entry {
+                        name: name.clone(),
+                        metadata: file.metadata.clone(),
+                        data: EntryData::File {
+                            length: file.length,
+                            data: file.data.clone(),
+                        },
+                    },
+                    (None, Err(_)) => continue,
+                    (None, Ok(i)) => {
+                        if matches!(entries[i].data, EntryData::Directory(_)) {
+                            return Err(corrupt("a file batch does not remove directories"));
+                        }
+                        entries.remove(i);
+                        self.removed += 1;
+                        shrunk = true;
+                        continue;
+                    }
+                }
+            } else {
+                let (child, metadata) = match found {
+                    Ok(i) => match entries[i].data {
+                        EntryData::Directory(child) => {
+                            if let Some(root) = root {
+                                self.budget.check_reference(root, child)?;
+                            }
+                            (Some(child), entries[i].metadata.clone())
+                        }
+                        _ => return Err(corrupt("path parent is not a directory")),
+                    },
+                    // Nothing below this name can be removed.
+                    Err(_) if group.iter().all(|(_, file)| file.is_none()) => continue,
+                    Err(_) => (None, empty_metadata()),
+                };
+                Entry {
+                    name: name.clone(),
+                    metadata,
+                    data: EntryData::Directory(self.directory(child, group, at + 1, retained)?),
+                }
+            };
+            match found {
+                Ok(i) => entries[i] = entry,
+                Err(i) => entries.insert(i, entry),
+            }
+        }
+        if !shrunk && let Some(root) = root {
             let (value, children) = encode_leaf(&entries);
             let hash = CanonicalObject {
                 kind: 3,
@@ -425,69 +586,333 @@ fn batch_page<S: ObjectStore + ?Sized>(
                 children,
             }
             .hash();
-            if let Some(root) = root.filter(|r| r.hash == hash) {
-                return Ok((
-                    0,
-                    vec![(
-                        entries.last().map_or_else(Vec::new, |e| e.name.clone()),
-                        root,
-                    )],
-                ));
+            if root.hash == hash {
+                return Ok(None);
             }
-            Ok((0, emit_leaves(store, &entries, budget, root, write_limit)?))
         }
-        DirectoryNode::Branch { height, fences } => {
-            if expected.is_some_and(|h| h != height) {
-                return Err(corrupt("directory height mismatch"));
-            }
-            if upper.is_some_and(|u| fences.last().unwrap().0.as_slice() != u)
-                || lower.is_some_and(|l| fences[0].0.as_slice() <= l)
-            {
-                return Err(corrupt("directory interval mismatch"));
-            }
-            let mut result = Vec::with_capacity(fences.len() + edits.len());
-            let mut start = 0;
-            for (i, (key, child)) in fences.iter().enumerate() {
-                let end = if i + 1 == fences.len() {
-                    edits.len()
-                } else {
-                    start
-                        + edits[start..]
-                            .partition_point(|edit| edit.0[at].as_slice() <= key.as_slice())
+        Ok(Some(OpenLeaf {
+            entries,
+            source: root,
+            limit,
+            shrunk,
+        }))
+    }
+
+    fn emit(&mut self, leaf: OpenLeaf) -> Result<Pages> {
+        if leaf.entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        emit_leaves(
+            self.store,
+            &leaf.entries,
+            self.budget,
+            leaf.source,
+            leaf.limit,
+        )
+    }
+
+    /// Read an unchanged leaf in order to join it with a sparse neighbor.
+    fn neighbor(
+        &mut self,
+        parent: ObjectRef,
+        page: &Page,
+        lower: Option<&[u8]>,
+        retained: usize,
+    ) -> Result<OpenLeaf> {
+        self.budget.check_reference(parent, page.1)?;
+        let (node, size) = self.read(page.1, retained)?;
+        self.retain(retained, size)?;
+        let DirectoryNode::Leaf(entries) = node else {
+            return Err(corrupt("directory height mismatch"));
+        };
+        check_leaf(
+            &entries,
+            Bounds {
+                height: Some(0),
+                lower,
+                upper: Some(&page.0),
+            },
+        )?;
+        Ok(OpenLeaf {
+            limit: leaf_write_limit(&entries, self.budget.directory_write_limit),
+            entries,
+            source: Some(page.1),
+            shrunk: false,
+        })
+    }
+
+    /// Edit the leaves below a branch of height one. At most one changed leaf
+    /// is open at a time, so memory does not grow with the number of leaves.
+    fn leaves(
+        &mut self,
+        root: ObjectRef,
+        fences: &[Page],
+        edits: &[FileEdit],
+        at: usize,
+        bounds: Bounds<'_>,
+        retained: usize,
+    ) -> Result<Forest> {
+        let mut pages: Pages = Vec::with_capacity(fences.len() + edits.len());
+        // The lower bound of the last page if this batch did not write it.
+        let mut untouched: Option<Option<&[u8]>> = None;
+        let mut open: Option<OpenLeaf> = None;
+        let mut lower = bounds.lower;
+        for (page, edits) in split_edits(fences, edits, at) {
+            let mut changed = None;
+            if !edits.is_empty() {
+                self.budget.check_reference(root, page.1)?;
+                let (node, size) = self.read(page.1, retained)?;
+                let retained = self.retain(retained, size)?;
+                let DirectoryNode::Leaf(entries) = node else {
+                    return Err(corrupt("directory height mismatch"));
                 };
-                if end == start {
-                    result.push((key.clone(), *child));
-                    continue;
-                }
-                budget.check_reference(root.unwrap(), *child)?;
-                let child_lower = if i == 0 {
-                    lower
-                } else {
-                    Some(fences[i - 1].0.as_slice())
-                };
-                let (_, changed) = batch_page(
-                    store,
-                    Some(*child),
-                    &edits[start..end],
-                    at,
-                    Some(height - 1),
-                    child_lower,
-                    Some(key),
-                    budget,
-                    retained,
+                check_leaf(
+                    &entries,
+                    Bounds {
+                        height: Some(0),
+                        lower,
+                        upper: Some(&page.0),
+                    },
                 )?;
-                result.extend(changed);
-                start = end;
+                changed = self.leaf(Some(page.1), entries, size, edits, at, retained)?;
             }
-            if result == fences {
-                return Ok((
-                    height,
-                    vec![(fences.last().unwrap().0.clone(), root.unwrap())],
-                ));
+            match changed {
+                // A leaf without entries leaves the tree.
+                Some(leaf) if leaf.entries.is_empty() => (),
+                Some(mut leaf) => {
+                    if let Some(mut previous) = open.take() {
+                        if (previous.sparse() || leaf.sparse()) && previous.absorb(&mut leaf) {
+                            leaf = previous;
+                        } else {
+                            pages.extend(self.emit(previous)?);
+                        }
+                    } else if let Some(before) = untouched
+                        && leaf.sparse()
+                    {
+                        let page = pages.last().expect("the untouched page is the last one");
+                        let mut previous = self.neighbor(root, page, before, retained)?;
+                        if previous.absorb(&mut leaf) {
+                            pages.pop();
+                            leaf = previous;
+                        }
+                    }
+                    untouched = None;
+                    open = Some(leaf);
+                }
+                None => {
+                    if let Some(mut leaf) = open.take() {
+                        if leaf.sparse()
+                            && leaf.absorb(&mut self.neighbor(root, page, lower, retained)?)
+                        {
+                            open = Some(leaf);
+                            untouched = None;
+                            lower = Some(&page.0);
+                            continue;
+                        }
+                        pages.extend(self.emit(leaf)?);
+                    }
+                    pages.push(page.clone());
+                    untouched = Some(lower);
+                }
             }
-            Ok((height, emit_branches(store, height, &result, budget, root)?))
+            lower = Some(&page.0);
+        }
+        if let Some(leaf) = open {
+            pages.extend(self.emit(leaf)?);
+        }
+        self.branch(root, 1, fences, pages)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "a branch, its inherited bounds and the edits below it"
+    )]
+    fn branches(
+        &mut self,
+        root: ObjectRef,
+        height: u64,
+        fences: &[Page],
+        edits: &[FileEdit],
+        at: usize,
+        bounds: Bounds<'_>,
+        retained: usize,
+    ) -> Result<Forest> {
+        let below = height - 1;
+        let mut pages: Pages = Vec::with_capacity(fences.len() + edits.len());
+        // A page that is too low for this branch and has no neighbor yet. There
+        // are no pages before it.
+        let mut low: Option<(u64, Page)> = None;
+        let mut lower = bounds.lower;
+        for (page, edits) in split_edits(fences, edits, at) {
+            let mut forest = if edits.is_empty() {
+                Forest {
+                    height: below,
+                    pages: vec![page.clone()],
+                }
+            } else {
+                self.budget.check_reference(root, page.1)?;
+                let bounds = Bounds {
+                    height: Some(below),
+                    lower,
+                    upper: Some(&page.0),
+                };
+                self.page(Some(page.1), edits, at, bounds, retained)?
+            };
+            lower = Some(&page.0);
+            if forest.pages.is_empty() {
+                continue;
+            }
+            if let Some(before) = low.take() {
+                let first = forest.pages.remove(0);
+                let joined = self.join(before, (forest.height, first), retained)?;
+                forest = Forest {
+                    height: joined.height,
+                    pages: [joined.pages, forest.pages].concat(),
+                };
+            } else if forest.height < below
+                && let Some(last) = pages.pop()
+            {
+                let next = forest.pages.remove(0);
+                forest = self.join((below, last), (forest.height, next), retained)?;
+            }
+            while forest.height < below && forest.pages.len() > 1 {
+                forest.height += 1;
+                forest.pages =
+                    emit_branches(self.store, forest.height, &forest.pages, self.budget, None)?;
+            }
+            if forest.height < below {
+                low = forest.pages.pop().map(|page| (forest.height, page));
+            } else {
+                pages.append(&mut forest.pages);
+            }
+        }
+        match low {
+            Some((height, page)) => Ok(Forest {
+                height,
+                pages: vec![page],
+            }),
+            None => self.branch(root, height, fences, pages),
         }
     }
+
+    /// Write a branch over its new children, unless they are the old ones or
+    /// too few.
+    fn branch(
+        &mut self,
+        root: ObjectRef,
+        height: u64,
+        fences: &[Page],
+        pages: Pages,
+    ) -> Result<Forest> {
+        if pages == fences {
+            let last = fences.last().expect("a branch has children").0.clone();
+            return Ok(Forest {
+                height,
+                pages: vec![(last, root)],
+            });
+        }
+        if pages.len() < 2 {
+            return Ok(Forest {
+                height: height - 1,
+                pages,
+            });
+        }
+        Ok(Forest {
+            height,
+            pages: emit_branches(self.store, height, &pages, self.budget, Some(root))?,
+        })
+    }
+
+    /// Put two neighboring subtrees together. The result is as high as the
+    /// higher one. Only the pages at the edge where they meet are written again.
+    fn join(&mut self, left: (u64, Page), right: (u64, Page), retained: usize) -> Result<Forest> {
+        let height = left.0.max(right.0);
+        if left.0 == right.0 {
+            return Ok(Forest {
+                height,
+                pages: vec![left.1, right.1],
+            });
+        }
+        let left_is_higher = left.0 > right.0;
+        let (host, guest) = if left_is_higher {
+            (left.1, right)
+        } else {
+            (right.1, left)
+        };
+        let (node, size) = self.read(host.1, retained)?;
+        let retained = self.retain(retained, size)?;
+        let DirectoryNode::Branch {
+            height: actual,
+            mut fences,
+        } = node
+        else {
+            return Err(corrupt("directory height mismatch"));
+        };
+        check_branch(
+            actual,
+            &fences,
+            Bounds {
+                height: Some(height),
+                lower: None,
+                upper: Some(&host.0),
+            },
+        )?;
+        if left_is_higher {
+            let edge = fences.pop().expect("a branch has children");
+            fences.extend(self.join((height - 1, edge), guest, retained)?.pages);
+        } else {
+            let edge = fences.remove(0);
+            let joined = self.join(guest, (height - 1, edge), retained)?.pages;
+            fences.splice(0..0, joined);
+        }
+        Ok(Forest {
+            height,
+            pages: emit_branches(self.store, height, &fences, self.budget, Some(host.1))?,
+        })
+    }
+}
+
+/// Each child of a branch with the edits that belong to it. Those after the
+/// last fence belong to the last child.
+fn split_edits<'a>(
+    fences: &'a [Page],
+    mut edits: &'a [FileEdit],
+    at: usize,
+) -> impl Iterator<Item = (&'a Page, &'a [FileEdit])> {
+    fences.iter().enumerate().map(move |(i, page)| {
+        let end = if i + 1 == fences.len() {
+            edits.len()
+        } else {
+            edits.partition_point(|edit| edit.0[at].as_slice() <= page.0.as_slice())
+        };
+        let (own, rest) = edits.split_at(end);
+        edits = rest;
+        (page, own)
+    })
+}
+
+fn check_leaf(entries: &[Entry], bounds: Bounds<'_>) -> Result<()> {
+    if bounds.height.is_some_and(|height| height != 0) {
+        return Err(corrupt("directory height mismatch"));
+    }
+    check_interval(entries, bounds.lower, bounds.upper)
+}
+
+fn check_branch(height: u64, fences: &[Page], bounds: Bounds<'_>) -> Result<()> {
+    if bounds.height.is_some_and(|expected| expected != height) {
+        return Err(corrupt("directory height mismatch"));
+    }
+    let (Some(first), Some(last)) = (fences.first(), fences.last()) else {
+        return Err(corrupt("empty directory branch"));
+    };
+    if bounds.upper.is_some_and(|upper| last.0.as_slice() != upper)
+        || bounds
+            .lower
+            .is_some_and(|lower| first.0.as_slice() <= lower)
+    {
+        return Err(corrupt("directory interval mismatch"));
+    }
+    Ok(())
 }
 
 // Incremental splits leave room on both sides. Greedily filling one page and

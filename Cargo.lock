@@ -2143,7 +2143,10 @@ dependencies = [
  "thiserror 2.0.18",
  "unicode-normalization",
  "windows-sys 0.61.2",
+ "zeroize",
  "zstd",
+ "zstd-safe",
+ "zstd-sys",
 ]
 
 [[package]]
@@ -2168,6 +2171,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

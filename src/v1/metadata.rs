@@ -11,7 +11,9 @@ use super::resources::{
 use super::{Error, ObjectRef, ObjectStore, Result, cbor_view, corrupt, schema};
 use std::sync::OnceLock;
 
+/// Identifier of the metadata profile.
 pub const PROFILE_ID: &str = "sac.metadata.v1";
+/// Version of the metadata profile that this module reads and writes.
 pub const VERSION: u32 = 1;
 /// Per-value encoded bound. Total collection size is governed by resource limits.
 pub const MAX_VALUE_BYTES: usize = 8 * 1024 * 1024;
@@ -91,11 +93,16 @@ fn directory_reader<S: ObjectStore + ?Sized>(
 /// A routed miss is not certified absence until the directory has been checked.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Lookup {
+    /// The value, in deterministic CBOR.
     Found(Vec<u8>),
+    /// No entry was found, but the directory was not checked. Damage could hide
+    /// one.
     NoMatchUnverified,
+    /// The checked directory has no such key.
     NotFound,
 }
 
+/// Reads the key-value metadata of a snapshot.
 pub struct MetadataReader<'a, S: ObjectStore + ?Sized> {
     reader: ArchiveReader<'a, S>,
     validated: OnceLock<DirectoryValidated>,
@@ -123,6 +130,7 @@ impl<'a, S: ObjectStore + ?Sized> MetadataReader<'a, S> {
             validated: OnceLock::new(),
         }
     }
+    /// The directory that holds the values.
     pub fn directory_root(&self) -> ObjectRef {
         self.reader.directory_root()
     }
@@ -149,6 +157,7 @@ impl<'a, S: ObjectStore + ?Sized> MetadataReader<'a, S> {
             }
         }
     }
+    /// The decoded value of a key, or `None` after a check that it is absent.
     pub fn get(&self, key: &str) -> Result<Option<Value>> {
         self.get_encoded(key)?
             .map(|bytes| cbor::decode(&bytes))
@@ -171,18 +180,77 @@ impl<'a, S: ObjectStore + ?Sized> MetadataReader<'a, S> {
             visitor(key, entry.length)
         })
     }
+    /// Check the complete directory once, so that a missing key is certain.
     pub fn validate_directory(&self) -> Result<()> {
         if self.validated.get().is_none() {
-            self.visit_keys(&mut |_, _| Ok(()))?;
-            let token = self.reader.validate_directory(&[])?;
+            let token = self
+                .reader
+                .validate_root_entries_with(&mut |entry, budget| {
+                    let [name, kind, _, value] = entry.fields()?;
+                    if kind.uint()? != 0 {
+                        return Err(corrupt(
+                            "metadata entries must be bounded, flat regular files",
+                        ));
+                    }
+                    let length = value.fields::<3>()?[0].uint()?;
+                    if length > MAX_VALUE_BYTES as u64 {
+                        return Err(corrupt(
+                            "metadata entries must be bounded, flat regular files",
+                        ));
+                    }
+                    budget.entry(length)?;
+                    let key = std::str::from_utf8(name.bytes()?)
+                        .map_err(|_| corrupt("metadata key UTF-8"))?;
+                    key_path(key)?;
+                    Ok(())
+                })?;
             let _ = self.validated.set(token);
         }
         Ok(())
     }
-    /// Validate all values using the allocation-free deterministic CBOR scanner.
+    /// Validate the metadata directory and all values in one streaming pass
+    /// using the allocation-free deterministic CBOR scanner and a single reused
+    /// buffer for extent-backed values.
     pub fn verify(&self) -> Result<()> {
-        self.validate_directory()?;
-        self.visit_keys(&mut |key, _| self.get_encoded(key).map(|_| ()))
+        let limits = self.reader.limits().clone();
+        let mut scratch = Vec::new();
+        let token = self
+            .reader
+            .validate_root_entries_with(&mut |entry, budget| {
+                let [name, kind, _, value] = entry.fields()?;
+                if kind.uint()? != 0 {
+                    return Err(corrupt(
+                        "metadata entries must be bounded, flat regular files",
+                    ));
+                }
+                let [file_length, storage, data] = value.fields::<3>()?;
+                let length = file_length.uint()?;
+                if length > MAX_VALUE_BYTES as u64 {
+                    return Err(corrupt(
+                        "metadata entries must be bounded, flat regular files",
+                    ));
+                }
+                budget.entry(length)?;
+                let key = std::str::from_utf8(name.bytes()?)
+                    .map_err(|_| corrupt("metadata key UTF-8"))?;
+                key_path(key)?;
+                if storage.uint()? == 0 {
+                    check_value(data.bytes()?, &limits)?;
+                } else {
+                    if length > limits.max_file_bytes
+                        || length as usize > limits.max_memory_bytes / 4
+                    {
+                        return Err(Error::Limit("metadata value"));
+                    }
+                    scratch.clear();
+                    self.reader
+                        .read_entry_view(entry, 0, length, &mut scratch, budget)?;
+                    check_value(&scratch, &limits)?;
+                }
+                Ok(())
+            })?;
+        let _ = self.validated.set(token);
+        Ok(())
     }
     /// Atomically export canonical value files plus the standard extraction report.
     pub fn export(&self, destination: &std::path::Path) -> Result<resources::ExtractionReport> {
@@ -203,6 +271,8 @@ pub struct MetadataEditor<'a, S: ObjectStore> {
     directory_validated: bool,
 }
 impl<'a, S: ObjectStore> MetadataEditor<'a, S> {
+    /// Edit the metadata of a snapshot. The store gets new objects, and the
+    /// snapshot itself stays as it is.
     pub fn open(store: &'a mut S, snapshot: ObjectRef, limits: Limits) -> Result<Self> {
         let parts = SnapshotProfiles::discover(store, snapshot, &limits)?;
         let directory = parts
@@ -219,13 +289,18 @@ impl<'a, S: ObjectStore> MetadataEditor<'a, S> {
             directory_validated: directory.is_none(),
         })
     }
+    /// Set a value. Returns false if the key had it already.
     pub fn set(&mut self, key: &str, value: &Value) -> Result<bool> {
-        // Check the owned model before encoding, including canonical map order.
-        if cbor::encoded_len(value) > MAX_VALUE_BYTES {
+        // Check nesting and size before allocating, then encode canonically
+        // with sorted/unique map keys.
+        if cbor::checked_encoded_len(value, 0)? > MAX_VALUE_BYTES {
             return Err(Error::Limit("metadata value"));
         }
-        self.set_encoded(key, &cbor::encode(value))
+        let encoded = value.encode()?;
+        self.set_encoded(key, &encoded)
     }
+    /// Set a value that is given as deterministic CBOR. Returns false if the
+    /// key had it already.
     pub fn set_encoded(&mut self, key: &str, bytes: &[u8]) -> Result<bool> {
         let path = key_path(key)?;
         check_value(bytes, &self.limits)?;
@@ -270,6 +345,7 @@ impl<'a, S: ObjectStore> MetadataEditor<'a, S> {
         self.changed = true;
         Ok(true)
     }
+    /// Remove a key. Returns false if it was absent.
     pub fn remove(&mut self, key: &str) -> Result<bool> {
         let path = key_path(key)?;
         let Some(directory) = self.directory else {
@@ -300,6 +376,8 @@ impl<'a, S: ObjectStore> MetadataEditor<'a, S> {
         self.changed = true;
         Ok(true)
     }
+    /// Write a snapshot with the changes and return it, or return the original
+    /// if nothing changed. The caller publishes it.
     pub fn finish(mut self) -> Result<ObjectRef> {
         if !self.changed {
             return Ok(self.original);
@@ -328,5 +406,79 @@ impl<'a, S: ObjectStore> MetadataEditor<'a, S> {
             self.parts.profiles,
             self.parts.features,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v1::MemoryStore;
+
+    #[test]
+    fn single_pass_verify_covers_inline_and_extent_backed_values_and_rejects_corrupt_cbor() {
+        let mut store = MemoryStore::sealed();
+        let dir = ArchiveBuilder::new(&mut store).finish_directory().unwrap();
+        let base_snap = resources::snapshot(&mut store, dir, vec![], vec![]).unwrap();
+
+        // Mix inline (<48 KiB) and extent-backed (>64 KiB) valid canonical CBOR metadata.
+        let mut editor = MetadataEditor::open(&mut store, base_snap, Limits::default()).unwrap();
+        editor
+            .set("org.example.inline", &Value::text("small"))
+            .unwrap();
+        editor
+            .set("org.example.large", &Value::Bytes(vec![0xab; 80 * 1024]))
+            .unwrap();
+        let snap = editor.finish().unwrap();
+
+        let reader = MetadataReader::open(&store, snap, Limits::default())
+            .unwrap()
+            .unwrap();
+        reader.verify().unwrap();
+        assert_eq!(reader.get("org.example.missing").unwrap(), None);
+        assert_eq!(
+            reader.get("org.example.inline").unwrap(),
+            Some(Value::text("small"))
+        );
+
+        // Craft an extent-backed metadata value with invalid CBOR (non-canonical/truncated)
+        // and verify single-pass verify rejects it cleanly.
+        let mut bad_store = MemoryStore::sealed();
+        let bad_dir_root = {
+            let mut b = ArchiveBuilder::new(&mut bad_store);
+            b.add_file(&[b"org.example.bad".to_vec()], &vec![0xff; 70 * 1024])
+                .unwrap();
+            b.finish_directory().unwrap()
+        };
+        let empty_dir = ArchiveBuilder::new(&mut bad_store)
+            .finish_directory()
+            .unwrap();
+        let bad_root = bad_store
+            .put(
+                8,
+                1,
+                &cbor::encode(&Value::Array(vec![
+                    Value::text(PROFILE_ID),
+                    Value::text("root"),
+                    Value::Uint(1),
+                    Value::bytes([0x81, 0x00]),
+                ])),
+                &[bad_dir_root],
+            )
+            .unwrap();
+        let bad_snap = resources::snapshot(
+            &mut bad_store,
+            empty_dir,
+            vec![Profile {
+                id: PROFILE_ID.into(),
+                version: VERSION,
+                root: bad_root,
+            }],
+            vec![],
+        )
+        .unwrap();
+        let bad_reader = MetadataReader::open(&bad_store, bad_snap, Limits::default())
+            .unwrap()
+            .unwrap();
+        assert!(matches!(bad_reader.verify(), Err(Error::Corrupt(_))));
     }
 }

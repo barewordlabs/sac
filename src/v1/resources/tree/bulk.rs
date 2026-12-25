@@ -172,7 +172,6 @@ impl Spool {
 struct Record {
     path: ResourcePath,
     entry: Entry,
-    encoded: Vec<u8>,
 }
 
 struct MergeHead {
@@ -239,7 +238,36 @@ fn value_heap_bytes(value: &Value) -> usize {
         _ => 0,
     }
 }
+fn reference_encoded_len(r: ObjectRef) -> usize {
+    1 + (cbor::head_len(32) + 32)
+        + cbor::head_len(r.address.offset)
+        + cbor::head_len(u64::from(r.address.length))
+}
+
 impl Record {
+    fn encoded_len(&self) -> usize {
+        let path_len = cbor::head_len(self.path.len() as u64)
+            + self
+                .path
+                .iter()
+                .map(|c| cbor::head_len(c.len() as u64) + c.len())
+                .sum::<usize>();
+        let value_len = match &self.entry.data {
+            EntryData::File {
+                length,
+                data: FileData::Inline(b),
+            } => 1 + 1 + cbor::head_len(*length) + 1 + cbor::head_len(b.len() as u64) + b.len(),
+            EntryData::File {
+                length,
+                data: FileData::Extents(r),
+            } => 1 + 1 + cbor::head_len(*length) + 1 + reference_encoded_len(*r),
+            EntryData::Directory(r) => 1 + 1 + reference_encoded_len(*r),
+            EntryData::Symlink(target) => {
+                1 + 1 + cbor::head_len(target.len() as u64) + target.len()
+            }
+        };
+        1 + path_len + cbor::encoded_len(&self.entry.metadata) + value_len
+    }
     fn resident_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             .saturating_add(
@@ -258,10 +286,19 @@ impl Record {
                 EntryData::Symlink(bytes) => bytes.capacity(),
                 _ => 0,
             })
-            .saturating_add(self.encoded.capacity())
     }
     fn new(path: &[Vec<u8>], metadata: Value, data: EntryData) -> Self {
-        let value = match &data {
+        Self {
+            path: path.to_vec(),
+            entry: Entry {
+                name: path.last().unwrap().clone(),
+                metadata,
+                data,
+            },
+        }
+    }
+    fn encode(&self) -> Vec<u8> {
+        let value = match &self.entry.data {
             EntryData::File {
                 length,
                 data: FileData::Inline(b),
@@ -278,20 +315,11 @@ impl Record {
             EntryData::Directory(r) => array(vec![uint(1), reference(*r)]),
             EntryData::Symlink(target) => array(vec![uint(2), Value::Bytes(target.clone())]),
         };
-        let encoded = cbor::encode(&array(vec![
-            array(path.iter().cloned().map(Value::Bytes).collect()),
-            metadata.clone(),
+        cbor::encode(&array(vec![
+            array(self.path.iter().cloned().map(Value::Bytes).collect()),
+            self.entry.metadata.clone(),
             value,
-        ]));
-        Self {
-            path: path.to_vec(),
-            entry: Entry {
-                name: path.last().unwrap().clone(),
-                metadata,
-                data,
-            },
-            encoded,
-        }
+        ]))
     }
     fn decode(encoded: Vec<u8>) -> Result<Self> {
         let value = cbor::decode(&encoded)?;
@@ -327,7 +355,6 @@ impl Record {
                 data,
             },
             path,
-            encoded,
         })
     }
 }
@@ -374,12 +401,13 @@ impl Bulk {
         }
         self.time()?;
         let record = Record::new(path, metadata, data);
-        if record.encoded.len() > self.max_record {
+        let encoded_len = record.encoded_len();
+        if encoded_len > self.max_record {
             return Err(Error::Limit("bulk record memory"));
         }
         let charge = record
             .resident_bytes()
-            .max(record.encoded.len().saturating_mul(4).saturating_add(512));
+            .max(encoded_len.saturating_mul(4).saturating_add(512));
         if charge > self.limits.max_memory_bytes / 8 {
             return Err(Error::Limit("bulk record resident memory"));
         }
@@ -400,7 +428,7 @@ impl Bulk {
         self.buffered.sort_by(|a, b| a.path.cmp(&b.path));
         let mut run = self.spool()?;
         for record in self.buffered.drain(..) {
-            run.write(&record.encoded)?;
+            run.write(&record.encode())?;
         }
         self.memory = 0;
         run.seal()?;
@@ -464,13 +492,7 @@ impl Bulk {
         if self.levels.is_empty() {
             let mut records = std::mem::take(&mut self.buffered);
             records.sort_by(|a, b| a.path.cmp(&b.path));
-            return self.build_directories(
-                store,
-                records.into_iter().map(|record| {
-                    crate::v1::cbor_view::view(&record.encoded)?;
-                    Ok(record)
-                }),
-            );
+            return self.build_directories(store, records.into_iter().map(Ok));
         }
         self.flush()?;
         let mut runs: Vec<_> = self.levels.drain(..).flatten().collect();
@@ -832,5 +854,51 @@ mod memory_tests {
         );
         assert!(bulk.quota.counters.written.load(Ordering::Relaxed) > 0);
         assert!(bulk.memory <= bulk.limits.max_memory_bytes / 8);
+    }
+
+    #[test]
+    fn lazy_encoded_len_matches_actual_cbor_encoding_for_all_variants() {
+        let dummy_ref = ObjectRef {
+            hash: ObjectHash([0x42; 32]),
+            address: crate::v1::ChunkAddress {
+                offset: 123_456_789,
+                length: 65_536,
+            },
+        };
+        let meta = cbor::text_map(vec![
+            ("mode", Value::Uint(0o755)),
+            ("org.example.tag", Value::text("release-candidate")),
+        ]);
+        let records = [
+            Record::new(
+                &path_from_str("a/b/inline.txt").unwrap(),
+                meta.clone(),
+                EntryData::File {
+                    length: 512,
+                    data: FileData::Inline(vec![7; 512]),
+                },
+            ),
+            Record::new(
+                &path_from_str("a/b/extents.bin").unwrap(),
+                meta.clone(),
+                EntryData::File {
+                    length: 10_000_000,
+                    data: FileData::Extents(dummy_ref),
+                },
+            ),
+            Record::new(
+                &path_from_str("a/b/dir").unwrap(),
+                empty_metadata(),
+                EntryData::Directory(dummy_ref),
+            ),
+            Record::new(
+                &path_from_str("a/b/link").unwrap(),
+                empty_metadata(),
+                EntryData::Symlink(b"../target".to_vec()),
+            ),
+        ];
+        for record in &records {
+            assert_eq!(record.encoded_len(), record.encode().len());
+        }
     }
 }

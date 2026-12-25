@@ -27,6 +27,10 @@ live:    [preamble + zero fill to 4096][slot A][slot B]
          [frames ...][commit][trailer][later frames/commit/trailer ...]
 ```
 
+A reader rejects a live file whose fill is not zero. A native writer uses this
+while it changes data in place, see
+[native same-file maintenance](#native-same-file-maintenance).
+
 Live slots each occupy 4,096 bytes at offsets 4,096 and 8,192. The first live
 record is at 12,288. Sealed records begin at 128. A live reader pins the selected
 committed end and ignores an unselected suffix. A sealed reader requires the
@@ -529,10 +533,13 @@ of retired frames remain physically framed for older pinned generations. Native
 readers retain authenticated root closures; arbitrary retired object locators
 are not lifetime pins. Destructive frame reuse and sliding compaction require
 durable redo before overwriting source bytes. A pending transaction must block
-reader admission until recovery completes. Completed containers remain ordinary
-self-contained SAC1; implementation journals are temporary recovery state.
+reader admission until recovery completes. For this, the zero fill of the first
+page is not zero from before the first change until after the last one is
+durable, so every conforming reader rejects the file. Completed containers remain
+ordinary self-contained SAC1; implementation journals are temporary recovery
+state.
 
-The Rust native API's cooperation, owner-private storage, persistent journal,
-limits and filesystem support contract is in
+The Rust native API's locks, journal, limits and filesystem support contract is
+in
 [Same-file native maintenance](../docs/same-file-maintenance.md). Uncoordinated
 and cross-host readers require the existing copy and replace operation.

@@ -24,16 +24,22 @@ const VERSION: u32 = 2;
 const MAX_RECIPIENT_CHARS: usize = 4096;
 const PAYLOAD: &[u8] = b"payload.age";
 
+/// Bounds on encrypting and decrypting an archive.
 #[derive(Clone, Debug)]
 pub struct PrivacyLimits {
+    /// Bounds on checking the archive itself.
     pub resources: Limits,
+    /// Largest input file.
     pub max_input_bytes: u64,
+    /// Largest output file.
     pub max_output_bytes: u64,
     /// Aggregate private staging bytes, including ciphertext and archive output.
     pub max_temp_bytes: u64,
+    /// Largest identity file.
     pub max_key_bytes: u64,
     /// A post-quantum recipient adds about 1,560 bytes to the header.
     pub max_age_header_bytes: u64,
+    /// Recipients or identity files in one call.
     pub max_keys: usize,
     /// Zero disables opening/wrapping; this API supports exactly one level.
     pub max_nesting: usize,
@@ -329,13 +335,7 @@ fn install(temp: tempfile::NamedTempFile, destination: &Path, work: &Work<'_>) -
     temp.as_file().sync_all()?;
     temp.persist_noclobber(destination)
         .map_err(|e| Error::Io(e.error))?;
-    File::open(
-        destination
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new(".")),
-    )?
-    .sync_all()?;
+    super::native::sync_parent(destination)?;
     Ok(())
 }
 /// Explain a key that did not parse. The message never repeats the key.
@@ -356,6 +356,7 @@ fn key_error(key: &str, prefix: &str, message: &str) -> Error {
 /// the owner can read the file. It has the format of `age-keygen -pq`.
 pub fn create_identity(path: impl AsRef<Path>) -> Result<String> {
     use age::secrecy::ExposeSecret as _;
+    let path = path.as_ref();
     let identity = age::pq::Identity::generate();
     let recipient = identity.to_public().to_string();
     let mut options = std::fs::OpenOptions::new();
@@ -369,6 +370,7 @@ pub fn create_identity(path: impl AsRef<Path>) -> Result<String> {
         identity.to_string().expose_secret()
     )?;
     file.sync_all()?;
+    super::native::sync_parent(path)?;
     Ok(recipient)
 }
 
@@ -496,15 +498,28 @@ pub fn open_file(
         if !std::fs::metadata(path)?.is_file() {
             return Err(corrupt("privacy identity must be a regular file"));
         }
-        let mut data = Vec::new();
-        File::open(path)?
-            .take(
-                limits
-                    .max_key_bytes
-                    .saturating_sub(key_bytes)
-                    .saturating_add(1),
-            )
-            .read_to_end(&mut data)?;
+        let file = File::open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(corrupt("privacy identity must be a regular file"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if meta.permissions().mode() & 0o077 != 0 {
+                return Err(Error::Unsupported(
+                    "other users can access this privacy identity; run chmod 600 on it".into(),
+                ));
+            }
+        }
+        let mut data = zeroize::Zeroizing::new(Vec::new());
+        file.take(
+            limits
+                .max_key_bytes
+                .saturating_sub(key_bytes)
+                .saturating_add(1),
+        )
+        .read_to_end(&mut data)?;
         key_bytes = key_bytes
             .checked_add(data.len() as u64)
             .ok_or(Error::Limit("privacy key bytes"))?;

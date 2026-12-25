@@ -7,8 +7,10 @@ use super::{
     cbor::{self, Value},
 };
 
+/// Largest signed message that is accepted.
 pub const MAX_SIGN1_BYTES: usize = 1024;
 
+/// A signed statement about one snapshot, read but not yet verified.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attestation {
     purpose: String,
@@ -20,15 +22,20 @@ pub struct Attestation {
 }
 
 impl Attestation {
+    /// What the signer states, as an identifier such as
+    /// `org.example.release/v1`.
     pub fn purpose(&self) -> &str {
         &self.purpose
     }
+    /// The snapshot that the statement is about.
     pub fn snapshot(&self) -> ObjectHash {
         self.snapshot
     }
+    /// The identifier of the signing key, if the message names one.
     pub fn key_id(&self) -> Option<&[u8]> {
         self.key_id.as_deref()
     }
+    /// The raw Ed25519 signature.
     pub fn signature(&self) -> &[u8; 64] {
         &self.signature
     }
@@ -213,11 +220,15 @@ pub fn parse_cose_sign1(encoded: &[u8]) -> Result<Attestation> {
 /// means a signature or publisher was accepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StructureStatus {
+    /// The message has the required form.
     ValidStructure,
+    /// The message is malformed.
     Invalid,
+    /// The message uses an algorithm or a form that this version does not know.
     Unsupported,
 }
 impl StructureStatus {
+    /// The name that the command-line tools report.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ValidStructure => "valid-structure",
@@ -226,13 +237,20 @@ impl StructureStatus {
         }
     }
 }
+/// What is known about one attestation of a commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttestationOutcome {
+    /// Position in the commit's catalogue.
     pub index: usize,
+    /// Whether the message has the required form.
     pub structure: StructureStatus,
+    /// Whether a caller's trust policy accepted the signature.
     pub signature_accepted: bool,
+    /// What the signer states, if the message could be read.
     pub purpose: Option<String>,
+    /// The snapshot that is signed, if the message could be read.
     pub snapshot: Option<ObjectHash>,
+    /// Why the message is invalid or unsupported.
     pub detail: Option<String>,
 }
 

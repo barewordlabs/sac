@@ -3,8 +3,13 @@
 `resources::LiveMap` is a portable flat byte-name map with a standard immutable
 resource snapshot as its base and an authenticated bucketed Patricia trie as its
 delta. `NativeStore::live_map` opens the selected map or creates an empty editor
-for a new live store. Retain the editor across updates. `set` appends immutable
-objects and changes the editor root only after successful admission and writes.
+for a new live store. Retain the editor across updates. An edit is admitted
+against the limits and then waits in the memory of the editor, at most 8 MiB of
+keys, values of up to 128 bytes and a charge of 128 bytes for each. Larger values
+are appended at once, and only their references wait. A full buffer, `snapshot`
+and `publish` merge all waiting edits into the trie; `checkpoint` merges them
+directly into the base. A failure leaves the map as it was, with the edits still
+waiting. Readers and clones see waiting edits.
 `publish` uses the existing native publication protocol, including the chunk
 barrier before root-slot installation and the slot synchronization before success.
 An unsuccessful publication poisons the writer according to the native protocol.
@@ -14,11 +19,14 @@ the editor after compaction/relocation to use the replacement physical reference
 
 Keys are nonempty resource components of at most 4,096 bytes: no NUL, slash,
 `.` or `..`. Values are byte strings of at most `MAX_CHUNK_SIZE - 8` bytes. Empty
-values are supported. Nested paths, metadata, deletion and concurrent editor
-mutation are outside this profile. Bounds charge the base plus delta, including
-shadowed base records: at most 1,000,000 retained records and 512 MiB of logical
-key/value bytes. These are logical limits, not a total RSS bound. `checkpoint`
-releases the delta's charge. Applications choose checkpoint and publication cadence.
+values and key deletion (`remove`, via tombstone delta entries) are supported.
+Nested paths, metadata and concurrent editor mutation are outside this profile.
+Default bounds charge the base plus delta, including shadowed base records and
+tombstones: at most 1,000,000 retained records and 512 MiB of logical key/value
+bytes (configurable via `LiveMapOptions`). These are logical limits, not a total
+RSS bound. `checkpoint` merges updates and removes tombstoned keys from the base
+layer, releasing the delta's charge. Applications choose checkpoint and
+publication cadence.
 
 ## Snapshot and compatibility
 
@@ -72,6 +80,8 @@ u16 edge count and strictly ordered u8 labels. At least two alternatives,
 counting the terminal, are required. Each edge consumes one strong node child.
 
 A value tag from 0 to 128 gives an inline byte length followed by those bytes.
+Tag 254 encodes a deletion tombstone (0 payload bytes and 0 children) that shadows
+any entry with the same key in the base layer until the next checkpoint.
 Tag 255 is followed by a u32 length and consumes one strong `value` child.
 Terminal/row children precede edge children in encounter order. Unused children,
 unknown flags/tags, trailing bytes and invalid bounds are rejected. Node canonical
@@ -90,12 +100,18 @@ retains only the two layer handles and does not preload a key index. A miss is
 authoritative only for a fully admitted or successfully constructed view.
 All subsequent route reads authenticate references through `ObjectStore`.
 
-Edits rewrite the affected trie path and bounded leaf bucket. Checkpoint verifies
-and sorts delta entries, then merges batches of at most 512 changed keys through
-the ordinary resource builder. Unchanged base pages retain exact references;
-large delta byte objects become shared extent references instead of being copied.
+A merge of edits writes each trie node that it touches once, after its children.
+The trie depends only on its keys and values: however edits are grouped, the
+result has the same identity. Checkpoint verifies
+and sorts delta entries, then merges batches of at most 512 changed or deleted
+keys through the ordinary resource builder, which writes each touched base page
+once for a batch.
+Unchanged base pages retain exact references; large delta byte objects become
+shared extent references instead of being copied.
 The editor selects the replacement base and clears the delta only after every
 batch and the replacement snapshot succeeds. An earlier failure leaves the
 selected view unchanged, though unreferenced appended objects may remain.
+`LiveMapReader::visit_keys` and `visit_entries` stream the merged logical view
+in ascending key order without materializing all values in memory.
 `verify` explicitly materializes the complete logical map; it is not used on
 the normal per-edit or point-lookup path.

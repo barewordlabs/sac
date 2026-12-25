@@ -50,17 +50,24 @@ fn outer(ciphertext: &[u8], version: u32, extra: bool) -> Vec<u8> {
     store.publish(snapshot).unwrap();
     store.as_bytes().to_vec()
 }
+fn write_private(path: &Path, content: &str) {
+    fs::write(path, content).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
 fn identity(dir: &Path, name: &str) -> (String, PathBuf) {
     let key = age::pq::Identity::generate();
     let path = dir.join(name);
-    fs::write(
+    write_private(
         &path,
-        format!(
+        &format!(
             "# external test identity\n{}\n",
             key.to_string().expose_secret()
         ),
-    )
-    .unwrap();
+    );
     (key.to_public().to_string(), path)
 }
 #[test]
@@ -356,7 +363,7 @@ fn classic_and_malformed_keys_are_refused_without_being_repeated() {
     let secret = "QQPQGQ5ZSXN8";
     let identity = d.join("bad-identity");
     let open = |line: String| {
-        fs::write(&identity, line).unwrap();
+        write_private(&identity, &line);
         privacy::open_file(
             d.join("private.sac"),
             d.join("opened.sac"),
@@ -541,4 +548,45 @@ fn outer_unreachable_plaintext_is_rejected() {
     .unwrap_err();
     assert!(error.to_string().contains("unreachable frames"), "{error}");
     assert!(!d.join("opened.sac").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn open_file_refuses_group_or_world_readable_identity_files() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let original = inner(&d.join("inner.sac"));
+    let (recipient, key) = identity(d, "key");
+    privacy::wrap_file(
+        d.join("inner.sac"),
+        d.join("wrapped.sac"),
+        &[recipient],
+        PrivacyLimits::default(),
+    )
+    .unwrap();
+    for mode in [0o640, 0o644, 0o604] {
+        fs::set_permissions(&key, fs::Permissions::from_mode(mode)).unwrap();
+        let error = privacy::open_file(
+            d.join("wrapped.sac"),
+            d.join("opened.sac"),
+            std::slice::from_ref(&key),
+            PrivacyLimits::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, Error::Unsupported(_)),
+            "mode {mode:o}: {error}"
+        );
+        assert!(!d.join("opened.sac").exists());
+    }
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    privacy::open_file(
+        d.join("wrapped.sac"),
+        d.join("opened.sac"),
+        &[key],
+        PrivacyLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(fs::read(d.join("opened.sac")).unwrap(), original);
 }
