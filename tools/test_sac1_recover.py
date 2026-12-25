@@ -81,7 +81,7 @@ class Builder:
 
     def publish(self, directory, profiles=(), generation=1, features=(), attestations=None):
         roots = [directory] + [item[2] for item in profiles]
-        snapshot = self.add(2, [0, [[name, version, i + 1] for i, (name, version, _) in enumerate(profiles)], list(features)], roots)
+        self.snapshot = snapshot = self.add(2, [0, [[name, version, i + 1] for i, (name, version, _) in enumerate(profiles)], list(features)], roots)
         if attestations is None:
             commit = self.add(1, [0, None, None], [snapshot])
         else:
@@ -476,9 +476,14 @@ class RecoveryTests(unittest.TestCase):
             with self.assertRaises(sac.SacError):
                 archive.metadata_get("org.example.custom")
 
-    @unittest.skipUnless(os.environ.get("SAC_TEST_BINARY"), "set SAC_TEST_BINARY for native CLI interoperability")
     def test_generic_metadata_native_cli_interoperability(self):
-        native = os.environ["SAC_TEST_BINARY"]
+        native = os.environ.get("SAC_TEST_BINARY")
+        if not native:
+            if os.environ.get("SAC_REQUIRE_NATIVE") == "1":
+                self.fail("SAC_REQUIRE_NATIVE=1 requires SAC_TEST_BINARY to be set")
+            self.skipTest("set SAC_TEST_BINARY for native CLI interoperability")
+        if not os.path.isfile(native):
+            self.fail(f"SAC_TEST_BINARY does not exist: {native}")
         source = self.root / "original.bin"
         source.write_bytes(b"original resource bytes")
         live = self.root / "native.sac"

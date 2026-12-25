@@ -87,9 +87,18 @@ class RecoveryRecords(unittest.TestCase):
             self.assertFalse(failed.exists())
             self.assertNotEqual(run("repair",source,records).returncode,0)
 
-    @unittest.skipUnless(os.environ.get("SAC_TEST_BINARY"), "set SAC_TEST_BINARY for native interoperability")
+    def require_native_binary(self):
+        native = os.environ.get("SAC_TEST_BINARY")
+        if not native:
+            if os.environ.get("SAC_REQUIRE_NATIVE") == "1":
+                self.fail("SAC_REQUIRE_NATIVE=1 requires SAC_TEST_BINARY to be set")
+            self.skipTest("set SAC_TEST_BINARY for native interoperability")
+        if not os.path.isfile(native):
+            self.fail(f"SAC_TEST_BINARY does not exist: {native}")
+        return native
+
     def test_embedded_profile_independent_repair_without_core_admission(self):
-        native = os.environ["SAC_TEST_BINARY"]
+        native = self.require_native_binary()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source, archive, protected = root / "input.bin", root / "input.sac", root / "protected.sac"
@@ -131,9 +140,8 @@ class RecoveryRecords(unittest.TestCase):
             self.assertIn(self.data,[p.read_bytes() for p in (extracted / "content").rglob("*") if p.is_file()])
             self.assertEqual(protected.read_bytes(),damaged)
 
-    @unittest.skipUnless(os.environ.get("SAC_TEST_BINARY"), "set SAC_TEST_BINARY for native interoperability")
     def test_rust_python_interoperability_on_real_archive_and_recovery(self):
-        native = os.environ["SAC_TEST_BINARY"]
+        native = self.require_native_binary()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source, archive = root / "input.bin", root / "archive.sac"

@@ -7,11 +7,17 @@ edition = "2021"
 [package.metadata]
 cargo-fuzz = true
 
+# `tests/support/graph.rs` asks for this feature of `sac`.
+[features]
+default = ["native"]
+native = []
+
 [dependencies]
 libfuzzer-sys = "0.4"
 
 [dependencies.sac]
 path = ".."
+features = ["native", "trust", "compression", "privacy-age"]
 
 [dependencies.sac-registry]
 path = "../registry"
@@ -29,6 +35,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "hostile_graph"
+path = "fuzz_targets/hostile_graph.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "write_sac1"
 path = "fuzz_targets/write_sac1.rs"
 test = false
@@ -38,6 +51,34 @@ bench = false
 [[bin]]
 name = "registry_layout"
 path = "fuzz_targets/registry_layout.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "registry_protocol"
+path = "fuzz_targets/registry_protocol.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "profiles_and_metadata"
+path = "fuzz_targets/profiles_and_metadata.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "attestation_and_recovery"
+path = "fuzz_targets/attestation_and_recovery.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "salvage_and_cbor"
+path = "fuzz_targets/salvage_and_cbor.rs"
 test = false
 doc = false
 bench = false

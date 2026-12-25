@@ -35,6 +35,7 @@ fuzz_target!(|data: &[u8]| {
         max_elapsed: Duration::from_millis(100),
         ..Limits::default()
     };
+    let _ = store.validate_physical_with_limits(&limits);
     if let Ok(archive) = ArchiveReader::open(&store, snapshot, limits) {
         let route = [b"hello.txt".to_vec()];
         let _ = archive.lookup_shared(&route);
