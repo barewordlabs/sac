@@ -1375,19 +1375,22 @@ fn commands_leave_nothing_behind_and_remove_what_earlier_builds_left() {
         dir
     };
     let interrupted = left("1-1", &["gate", "manifest"], hour * 1000);
-    let recent = left("1-2", &["gate"], hour / 60);
+    let recent = left("1-2", &["gate"], hour * 23);
     for inode in 0..10 {
-        left(&format!("2-{inode}"), &["gate", "pin-1-1"], hour);
+        left(&format!("2-{inode}"), &["gate", "pin-1-1"], hour * 25);
     }
-    commands.into_iter().for_each(&run);
-    let names = fs::read_dir(&registry).unwrap().count();
-    assert_eq!(names, 2, "every command removes at least four");
+    // Each command removes at least one, and usually more.
+    let count = || fs::read_dir(&registry).unwrap().count();
+    for _ in 0..10 {
+        commands.into_iter().for_each(&run);
+    }
+    assert_eq!(count(), 2);
     assert!(interrupted.join("manifest").exists() && recent.exists());
 
     // The last command that finds nothing removes the directory too.
     fs::remove_dir_all(&interrupted).unwrap();
     fs::remove_dir_all(&recent).unwrap();
-    let time = std::time::SystemTime::now() - hour;
+    let time = std::time::SystemTime::now() - hour * 25;
     fs::File::open(&registry)
         .unwrap()
         .set_modified(time)

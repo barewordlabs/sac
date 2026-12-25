@@ -7,24 +7,77 @@
 //! A directory has a `gate`, which is locked during admission and maintenance, a
 //! locked `pin-*` file for each reader, and `manifest` or `reuse` while a journal
 //! is pending. This build never creates any of it.
+//!
+//! Nobody asked for the removal, so it has to be right in every case. A
+//! directory goes only if all of this is certain, and stays otherwise:
+//!
+//! - It is a private directory of this user on a local disk, where locks work.
+//! - Its archive is gone, or nobody has used the directory for a day.
+//! - Nobody has a lock in it. A lock that cannot be tested counts as held.
+//! - It has no journal and nothing else that is unknown.
+//!
+//! The last three are checked while the gate is locked, for the directory that is
+//! open. So nobody can register in it, and a new directory with the same name
+//! is never taken for the old one.
+//!
+//! Everything goes through open directories and never follows a link, so nothing
+//! outside can be reached. The gate stays locked to the end and goes last, so a
+//! crash leaves a smaller directory that is as valid as before.
 use super::*;
+use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, openat, statat, unlinkat};
+use rustix::io::Errno;
+use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
 
 fn base() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
     Some(PathBuf::from(home).join(".sac-native"))
 }
-fn directory(base: &Path, file: &File) -> Result<PathBuf> {
+fn name_of(file: &File) -> Result<String> {
     let row = file.metadata()?;
-    Ok(base.join(format!("{}-{}", row.dev(), row.ino())))
+    Ok(format!("{}-{}", row.dev(), row.ino()))
 }
 /// Treat a missing file or directory as an answer.
-fn found<T>(result: std::io::Result<T>) -> Result<Option<T>> {
+fn found<T>(result: rustix::io::Result<T>) -> Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
+        Err(Errno::NOENT) => Ok(None),
+        Err(error) => Err(std::io::Error::from(error).into()),
     }
+}
+/// Open a directory if it is one that an earlier build of this user can have
+/// used. They refuse a link, and a directory of someone else or for others.
+fn open_private(parent: impl AsFd, name: impl rustix::path::Arg) -> Result<Option<File>> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir = match openat(parent, name, flags, Mode::empty()) {
+        Err(Errno::NOTDIR | Errno::LOOP | Errno::ACCESS | Errno::PERM) => None,
+        result => found(result)?,
+    };
+    let Some(dir) = dir.map(File::from) else {
+        return Ok(None);
+    };
+    let row = dir.metadata()?;
+    let private = row.uid() == platform::uid() && row.mode() & 0o077 == 0;
+    Ok(private.then_some(dir))
+}
+/// The directory of a file.
+fn open_directory(base: &Path, file: &File) -> Result<Option<File>> {
+    match open_private(CWD, base)? {
+        Some(base) => open_private(&base, name_of(file)?),
+        None => Ok(None),
+    }
+}
+/// Open a regular file without waiting for anything.
+fn open_regular(dir: &File, name: impl rustix::path::Arg, flags: OFlags) -> Result<Option<File>> {
+    let flags = flags | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let Some(file) = found(openat(dir, name, flags, Mode::RUSR | Mode::WUSR))? else {
+        return Ok(None);
+    };
+    let file = File::from(file);
+    if !file.metadata()?.is_file() {
+        return Err(corrupt("directory of an earlier build"));
+    }
+    Ok(Some(file))
 }
 
 /// Writers of earlier builds lock the whole file. On macOS that conflicts with
@@ -63,51 +116,51 @@ pub(super) struct Excluded {
 /// which online reclamation keeps, or the note of an in-place compaction, which
 /// it rejects.
 pub(super) fn exclude_readers(file: &File) -> Result<Option<Excluded>> {
-    match base() {
-        Some(base) => exclude_readers_in(&directory(&base, file)?),
-        None => Ok(None),
-    }
+    base().map_or(Ok(None), |base| exclude_readers_in(&base, file))
 }
-fn exclude_readers_in(dir: &Path) -> Result<Option<Excluded>> {
-    let Some(gate) = found(options(true).open(dir.join("gate")))? else {
+fn exclude_readers_in(base: &Path, file: &File) -> Result<Option<Excluded>> {
+    let Some(dir) = open_directory(base, file)? else {
+        return Ok(None);
+    };
+    let Some(gate) = open_regular(&dir, "gate", OFlags::RDWR)? else {
         return Ok(None);
     };
     let gate = FileLock::exclusive(gate)?;
-    if has_users(dir)? {
-        return Err(Error::Busy);
+    for entry in rustix::fs::Dir::read_from(&dir).map_err(std::io::Error::from)? {
+        let entry = entry.map_err(std::io::Error::from)?;
+        if is_registration(entry.file_name().to_bytes()) {
+            drop(lock_registration(&dir, entry.file_name())?);
+        }
     }
     Ok(Some(Excluded { _gate: gate }))
 }
-fn has_users(dir: &Path) -> Result<bool> {
-    let Some(entries) = found(std::fs::read_dir(dir))? else {
-        return Ok(false);
-    };
-    for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name();
-        if (name == "users" || name.as_encoded_bytes().starts_with(b"pin-"))
-            && let Some(pin) = found(options(false).open(entry.path()))?
-            && matches!(FileLock::exclusive(pin), Err(Error::Busy))
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+/// A file that its user keeps locked.
+fn is_registration(name: &[u8]) -> bool {
+    name == b"users" || name.starts_with(b"pin-")
+}
+/// Lock the file of a user that is gone. This fails if the user is not, and also
+/// if that is unknown for any reason.
+fn lock_registration(dir: &File, name: &std::ffi::CStr) -> Result<Option<FileLock>> {
+    let file = open_regular(dir, name, OFlags::RDONLY)?;
+    file.map(FileLock::exclusive).transpose()
 }
 
 /// Fail if an earlier build was interrupted while it changed this file. Only
 /// that build can read its journal.
 pub(super) fn check_journal(file: &File) -> Result<()> {
-    match base() {
-        Some(base) => check_journal_in(&directory(&base, file)?, file),
-        None => Ok(()),
-    }
+    base().map_or(Ok(()), |base| check_journal_in(&base, file))
 }
-fn check_journal_in(dir: &Path, file: &File) -> Result<()> {
+fn check_journal_in(base: &Path, file: &File) -> Result<()> {
+    let Some(dir) = open_directory(base, file)? else {
+        return Ok(());
+    };
     for name in ["manifest", "reuse"] {
-        if let Some(journal) = found(std::fs::read(dir.join(name)))?
-            && describes(name, &journal, file)?
-        {
+        let Some(journal) = open_regular(&dir, name, OFlags::RDONLY)? else {
+            continue;
+        };
+        let mut start = Vec::new();
+        journal.take(256).read_to_end(&mut start)?;
+        if describes(name, &start, file)? {
             return Err(Error::Unsupported(
                 "an earlier version of SAC was interrupted while it changed this file. \
                  Open the file for writing with that version once, then use this one"
@@ -139,17 +192,26 @@ fn describes(name: &str, journal: &[u8], file: &File) -> Result<bool> {
     })
 }
 
-/// How long nobody may have used a directory before it counts as abandoned. An
-/// earlier build could be about to lock a file in it.
-const ABANDONED: Duration = Duration::from_secs(600);
+/// How long nobody may have used a directory whose archive is gone. Nobody can
+/// open that archive any more, but this one may have been about to be created.
+const GONE: Duration = Duration::from_secs(600);
+/// The same for the directory of an archive that exists, or can exist for all we
+/// know. An earlier build could just be opening it. That fails if its directory
+/// is removed between two of its steps, which is less likely the longer it did
+/// not happen.
+const UNUSED: Duration = Duration::from_secs(24 * 3600);
 /// How long a process does not look again after it found nothing to remove.
 const QUIET: Duration = Duration::from_secs(60);
 /// Entries that one pass looks at, and those of them that it tries to lock.
 const LISTED: usize = 1024;
 const EXAMINED: usize = 64;
-/// A pass removes this many if it can, and more only while it is quick.
+/// A pass removes this many if it can, and more only while it is quick. It ends
+/// after a while in any case, because someone waits for it.
 const REMOVED: usize = 4;
 const QUICK: Duration = Duration::from_millis(2);
+const SLOW: Duration = Duration::from_millis(20);
+/// Files that one pass removes from a directory.
+const FILES: usize = 1024;
 
 /// Remove a few abandoned directories, unless there were none a moment ago.
 /// Nobody asked for this, so a failure is nobody's concern.
@@ -159,24 +221,36 @@ pub(super) fn tidy_sometimes() {
         return;
     };
     if next.is_none_or(|next| Instant::now() >= next) {
-        let removed = base().map_or(0, |base| tidy(&base, ABANDONED).unwrap_or(0));
+        let removed = base().map_or(0, |base| tidy(&base, GONE, UNUSED).unwrap_or(0));
         *next = (removed == 0).then(|| Instant::now() + QUIET);
     }
 }
-/// Remove a few abandoned directories, and return how many. The last pass also
-/// removes `base`.
-fn tidy(base: &Path, abandoned: Duration) -> Result<usize> {
+/// Remove a few abandoned directories, and return how many. When there is none
+/// left, `base` is removed after a day.
+fn tidy(base: &Path, gone: Duration, unused: Duration) -> Result<usize> {
+    tidy_since(Instant::now(), base, gone, unused)
+}
+fn tidy_since(start: Instant, base: &Path, gone: Duration, unused: Duration) -> Result<usize> {
     use std::hash::{BuildHasher, RandomState};
-    let start = Instant::now();
-    let Some(entries) = found(std::fs::read_dir(base))? else {
+    let Some(open) = open_private(CWD, base)? else {
         return Ok(0);
     };
-    let names: Vec<_> = entries
-        .take(LISTED)
-        .filter_map(|entry| Some(entry.ok()?.file_name()))
-        .collect();
+    if !has_reliable_locks(&open) {
+        return Ok(0);
+    }
+    let mut names = Vec::new();
+    for entry in rustix::fs::Dir::read_from(&open).map_err(std::io::Error::from)? {
+        let entry = entry.map_err(std::io::Error::from)?;
+        if !matches!(entry.file_name().to_bytes(), b"." | b"..") {
+            names.push(entry.file_name().to_owned());
+        }
+        if names.len() == LISTED {
+            break;
+        }
+    }
     if names.is_empty() {
-        if is_abandoned(base, abandoned) {
+        if is_idle(changed(&open)?, unused) {
+            // This never removes a directory that has got an entry meanwhile.
             std::fs::remove_dir(base)?;
         }
         return Ok(0);
@@ -185,59 +259,169 @@ fn tidy(base: &Path, abandoned: Duration) -> Result<usize> {
     let first = RandomState::new().hash_one(0) as usize % names.len();
     let (mut examined, mut removed) = (0, 0);
     for name in names[first..].iter().chain(&names[..first]) {
-        if examined == EXAMINED || removed >= REMOVED && start.elapsed() > QUICK {
+        // However slow this computer is, each pass examines one, so that they
+        // become fewer.
+        let elapsed = start.elapsed();
+        let is_enough = elapsed > QUICK && (removed >= REMOVED || elapsed > SLOW);
+        if examined == EXAMINED || examined > 0 && is_enough {
             break;
         }
-        let dir = base.join(name);
-        if is_abandoned(&dir, abandoned) {
-            examined += 1;
-            removed += usize::from(remove(&dir).unwrap_or(false));
-        }
+        let Some((device, inode)) = parse_name(name.to_bytes()) else {
+            continue;
+        };
+        let Ok(row) = statat(&open, &**name, AtFlags::SYMLINK_NOFOLLOW) else {
+            continue;
+        };
+        #[allow(clippy::unnecessary_cast)]
+        let changed = time(row.st_mtime as i64, row.st_mtime_nsec as i64);
+        let limit = if is_idle(changed, unused) {
+            unused
+        } else if is_idle(changed, gone) && is_archive_gone(device, inode) {
+            gone
+        } else {
+            continue;
+        };
+        examined += 1;
+        removed += usize::from(remove(&open, name, limit).unwrap_or(false));
     }
     Ok(removed)
 }
-fn is_abandoned(dir: &Path, abandoned: Duration) -> bool {
-    std::fs::symlink_metadata(dir).is_ok_and(|row| {
-        // A time in the future is an error here, and no proof of age.
-        let age = row.modified().map(|time| time.elapsed());
-        row.is_dir()
-            && row.uid() == platform::uid()
-            && row.mode() & 0o077 == 0
-            && matches!(age, Ok(Ok(age)) if age >= abandoned)
-    })
+/// Exactly what earlier builds write for a device and an inode.
+fn parse_name(name: &[u8]) -> Option<(u64, u64)> {
+    let name = std::str::from_utf8(name).ok()?;
+    let (device, inode) = name.split_once('-')?;
+    let numbers = (device.parse().ok()?, inode.parse().ok()?);
+    (format!("{}-{}", numbers.0, numbers.1) == name).then_some(numbers)
 }
-/// Remove the directory of a file if nobody uses it and it has no journal.
-fn remove(dir: &Path) -> Result<bool> {
-    let numbers = dir
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.split_once('-'))
-        .is_some_and(|(device, inode)| {
-            device.parse::<u64>().is_ok() && inode.parse::<u64>().is_ok()
-        });
-    if !numbers {
-        return Ok(false);
+/// The time of the last change, or nothing if it cannot be right.
+fn time(seconds: i64, nanoseconds: i64) -> Option<std::time::SystemTime> {
+    let nanoseconds = u32::try_from(nanoseconds).ok()?;
+    let since = Duration::new(u64::try_from(seconds).ok()?, nanoseconds);
+    std::time::UNIX_EPOCH.checked_add(since)
+}
+/// Creating a file in a directory changes this, and so does removing one.
+fn changed(dir: &File) -> Result<Option<std::time::SystemTime>> {
+    let row = dir.metadata()?;
+    Ok(time(row.mtime(), row.mtime_nsec()))
+}
+/// Whether a change is at least this long ago. One in the future is no proof.
+fn is_idle(changed: Option<std::time::SystemTime>, limit: Duration) -> bool {
+    changed.is_some_and(|time| time.elapsed().is_ok_and(|age| age >= limit))
+}
+/// Whether no file has this number any more. Only macOS can tell, by a name that
+/// every file has on a volume that supports it. The root of the volume shows
+/// whether this one does.
+fn is_archive_gone(device: u64, inode: u64) -> bool {
+    let exists = |inode| statat(CWD, format!("/.vol/{device}/{inode}"), AtFlags::empty()).map(drop);
+    cfg!(target_os = "macos") && exists(2).is_ok() && exists(inode) == Err(Errno::NOENT)
+}
+/// Whether locks in this directory are those of all its users. Another computer
+/// can have some on a network filesystem that this one does not see.
+fn has_reliable_locks(dir: &File) -> bool {
+    #[cfg(target_vendor = "apple")]
+    return rustix::fs::fstatfs(dir).is_ok_and(|row| row.f_flags & libc::MNT_LOCAL as u32 != 0);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // ext2 to ext4, XFS, Btrfs, F2FS, bcachefs, ZFS, overlayfs and tmpfs.
+        const LOCAL: [u32; 8] = [
+            0xef53,
+            0x5846_5342,
+            0x9123_683e,
+            0xf2f5_2010,
+            0xca45_1a4e,
+            0x2fc1_2fc1,
+            0x794c_7630,
+            0x0102_1994,
+        ];
+        rustix::fs::fstatfs(dir).is_ok_and(|row| LOCAL.contains(&(row.f_type as u32)))
     }
-    let gate = found(options(true).open(dir.join("gate")))?;
-    let _gate = gate.map(FileLock::exclusive).transpose()?;
-    let mut residue = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        match entry.file_name().as_encoded_bytes() {
-            // Without `manifest`, the next three belong to no journal.
-            b"gate" | b"users" | b"plan" | b"progress" | b"redo" => (),
-            name if name.starts_with(b".sac-tmp-") || name.starts_with(b"pin-") => (),
-            _ => return Ok(false),
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+    {
+        let _ = dir;
+        false
+    }
+}
+fn has_name(parent: &File, name: &std::ffi::CStr, file: &File) -> Result<bool> {
+    let named = found(statat(parent, name, AtFlags::SYMLINK_NOFOLLOW))?;
+    let row = file.metadata()?;
+    #[allow(clippy::unnecessary_cast)]
+    Ok(named
+        .is_some_and(|named| (named.st_dev as u64, named.st_ino as u64) == (row.dev(), row.ino())))
+}
+/// The files in a directory besides its gate, if earlier builds have written all
+/// of them and there is no journal.
+fn known_files(dir: &File) -> Result<Option<Vec<std::ffi::CString>>> {
+    let mut files = Vec::new();
+    for entry in rustix::fs::Dir::read_from(dir).map_err(std::io::Error::from)? {
+        let entry = entry.map_err(std::io::Error::from)?;
+        let name = entry.file_name();
+        let known = match name.to_bytes() {
+            b"." | b".." => continue,
+            // Without `manifest` the first three belong to no journal.
+            b"plan" | b"progress" | b"redo" | b"gate" => true,
+            other => is_registration(other) || other.starts_with(b".sac-tmp-"),
+        };
+        let row = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(std::io::Error::from)?;
+        if !known || FileType::from_raw_mode(row.st_mode) != FileType::RegularFile {
+            return Ok(None);
         }
-        residue.push(entry.path());
+        if name != c"gate" {
+            files.push(name.to_owned());
+        }
     }
-    if has_users(dir)? {
+    Ok(Some(files))
+}
+/// Remove the directory of an archive if nobody has used it for this time and it
+/// has no journal. An error means that something is not as expected, and then it
+/// stays.
+fn remove(base: &File, name: &std::ffi::CStr, limit: Duration) -> Result<bool> {
+    let Some(dir) = open_private(base, name)? else {
+        return Ok(false);
+    };
+    // From here on, no user is admitted.
+    let Some(gate) = open_regular(&dir, "gate", OFlags::RDWR)? else {
+        // Nobody can have registered without a gate. This never removes a
+        // directory that is not empty.
+        let empty = known_files(&dir)?.is_some_and(|files| files.is_empty());
+        if !empty || !is_idle(changed(&dir)?, limit) || !has_name(base, name, &dir)? {
+            return Ok(false);
+        }
+        unlinkat(base, name, AtFlags::REMOVEDIR).map_err(std::io::Error::from)?;
+        return Ok(true);
+    };
+    let gate = FileLock::exclusive(gate)?;
+    // Since the decision to remove it, another process can have removed the
+    // directory, and a user can have created the next one. That user does not
+    // see this lock if it has opened the previous gate. But then it has changed
+    // the directory just now.
+    if !has_name(&dir, c"gate", &gate)?
+        || !has_name(base, name, &dir)?
+        || !is_idle(changed(&dir)?, limit)
+    {
         return Ok(false);
     }
-    for path in residue {
-        found(std::fs::remove_file(path))?;
+    let Some(files) = known_files(&dir)? else {
+        return Ok(false);
+    };
+    // Builds of one day have a lock on `users` only, and none on the gate.
+    let mut users = None;
+    for file in files.iter().filter(|file| is_registration(file.to_bytes())) {
+        let lock = lock_registration(&dir, file)?;
+        if &**file == c"users" {
+            users = lock;
+        }
     }
-    std::fs::remove_dir(dir)?;
+    for file in files.iter().take(FILES) {
+        found(unlinkat(&dir, &**file, AtFlags::empty()))?;
+    }
+    if files.len() > FILES {
+        return Ok(false);
+    }
+    unlinkat(&dir, c"gate", AtFlags::empty()).map_err(std::io::Error::from)?;
+    // This fails if a user has created a new gate by now.
+    let removed = unlinkat(base, name, AtFlags::REMOVEDIR);
+    drop((users, gate));
+    removed.map_err(std::io::Error::from)?;
     Ok(true)
 }
 #[cfg(test)]

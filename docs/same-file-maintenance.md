@@ -82,9 +82,27 @@ creates nothing there. It works together with them as follows:
   being compacted in place.
 - If an earlier build was interrupted during maintenance, this version does not
   open the file and says so. Open the file for writing with that build once.
-- This version removes directories in `~/.sac-native` that nobody has used for
-  ten minutes, a few each time that it opens a live file, and in the end
-  `~/.sac-native` itself. A directory with a journal stays.
+- This version removes what those builds left in `~/.sac-native`, a few
+  directories each time that it opens a live file, and in the end
+  `~/.sac-native` itself.
+
+A directory is removed only if all of this is certain:
+
+- It is a private directory of this user, on a local disk, with the exact name
+  that earlier builds give.
+- Its archive no longer exists and nobody has used the directory for ten minutes,
+  or nobody has used it for a day. Only macOS can tell whether an archive with a
+  given number exists.
+- Nobody has a lock in it. A lock that cannot be tested counts as held.
+- It has no journal, and nothing else that those builds did not write.
+
+The last three are checked while its gate is locked, so nobody can register
+meanwhile. The gate goes last. After a crash, the rest is removed later.
+
+Otherwise it stays, and the command that found it is not affected. A program of an
+earlier build that opens an archive for the first time after a day, at the very
+moment of the removal, can fail with `No such file or directory` and works when it
+is repeated. Its data is never at risk.
 
 ## Journal
 

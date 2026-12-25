@@ -961,6 +961,17 @@ fn the_lock_file_of_a_name_exists_only_while_there_is_a_writer() {
     std::fs::write(&lock_file, b"other").unwrap();
     drop(store);
     assert_eq!(std::fs::read(&lock_file).unwrap(), b"other");
+
+    // Something with content is no lock file. A link leads nowhere.
+    let store = NativeStore::create_live(&path, [3; 16]).unwrap();
+    drop(store);
+    assert_eq!(std::fs::read(&lock_file).unwrap(), b"other");
+    std::fs::remove_file(&lock_file).unwrap();
+    let elsewhere = dir.path().join("elsewhere");
+    std::os::unix::fs::symlink(&elsewhere, &lock_file).unwrap();
+    assert!(NativeStore::create_live(&path, [3; 16]).is_err());
+    assert!(!elsewhere.exists());
+    assert!(std::fs::symlink_metadata(&lock_file).unwrap().is_symlink());
 }
 /// The previous writer replaces the file while the next one is opening it.
 #[cfg(unix)]

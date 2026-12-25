@@ -308,6 +308,12 @@ impl Fence {
         let Some(lock) = &self.lock else {
             return Ok(false);
         };
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(named) if named.is_file() => (),
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        }
         match same_file::Handle::from_path(&self.path) {
             Ok(named) => Ok(named == same_file::Handle::from_file(lock.try_clone()?)?),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -318,8 +324,14 @@ impl Fence {
 impl Drop for Fence {
     fn drop(&mut self) {
         // The directory can have been replaced, and then the name is not ours.
-        if !self.lock.as_ref().is_some_and(FileLock::is_owned) || !self.has_name().unwrap_or(false)
-        {
+        // Nobody writes to a lock file, so one with content is something else.
+        let is_ours = |lock: &FileLock| {
+            lock.is_owned()
+                && lock
+                    .metadata()
+                    .is_ok_and(|row| row.is_file() && row.len() == 0)
+        };
+        if !self.lock.as_ref().is_some_and(is_ours) || !self.has_name().unwrap_or(false) {
             return;
         }
         // Windows does not remove an open file, and neither one that another
@@ -370,12 +382,16 @@ fn publication_fence(path: &Path) -> Result<(PathBuf, Fence)> {
             .ok_or_else(|| corrupt("destination filename"))?;
         let lock_file = fence_path(&parent, name);
         #[cfg(unix)]
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(unix)]
         let fence = Fence::take(lock_file.clone(), || {
             Ok(OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create(true)
                 .truncate(false)
+                // Nobody can lead this to a file elsewhere.
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as _)
                 .open(&lock_file)?)
         })?;
         #[cfg(windows)]

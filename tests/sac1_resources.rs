@@ -1051,8 +1051,10 @@ fn deep_directory_tree_runs_within_one_mib_stack() {
         .spawn(|| {
             const DEPTH: usize = 200;
             let mut components: Vec<Vec<u8>> = Vec::with_capacity(DEPTH + 1);
-            for depth in 0..DEPTH {
-                components.push(format!("d{depth}").into_bytes());
+            // Short names, so that the path is within the limit of the system
+            // also in a temporary directory with a long name.
+            for _ in 0..DEPTH {
+                components.push(b"d".to_vec());
             }
             components.push(b"leaf.txt".to_vec());
 
