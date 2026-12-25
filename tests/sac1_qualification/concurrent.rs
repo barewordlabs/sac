@@ -488,6 +488,7 @@ pub(super) fn run(results: &mut Results, full: bool) {
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
+        #[cfg(unix)]
         let mut inodes = std::collections::BTreeSet::new();
         let named = fs::read_dir(&results.output)
             .unwrap()

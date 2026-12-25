@@ -4,12 +4,12 @@
 //! directory in the same snapshot. A separate WAL holds atomic mutation batches.
 //! A worker publishes one immutable generation while a bounded active table and
 //! a second durable WAL segment accept writes. Reads use a pinned checkpoint.
-use super::{durable, lock_data, sync_parent, verify_file_path};
+use super::{FileLock, durable, sync_parent, verify_file_path};
 use crate::v1::{
     Error, NativeReader, NativeStore, ObjectRef, ObjectStore, Result, cbor, corrupt, resources,
 };
 use resources::{ArchiveBuilder, ArchiveReader, EntryKind, Limits, Profile};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -17,7 +17,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+mod base;
+mod compact;
+mod view;
 mod wal_io;
+use base::Base;
+pub use view::{MemtableRange, MemtableSnapshot};
 
 const PROFILE: &str = "sac.memtable.v2";
 const LEGACY_PROFILE: &str = "sac.memtable.v1";
@@ -30,7 +35,8 @@ const ENTRY_OVERHEAD: usize = 512;
 const MAX_KEY: usize = 2047;
 const MAX_BATCH: usize = 1024;
 const MAX_VALUE: usize = 8 * 1024 * 1024;
-type Table = BTreeMap<Box<[u8]>, Option<Box<[u8]>>>;
+/// `None` is a deletion. Snapshots share keys and values with the tables.
+type Table = BTreeMap<Arc<[u8]>, Option<Arc<[u8]>>>;
 
 /// All limits are finite. The memory bound charges pending keys, values and a
 /// conservative 512 bytes per entry (including tombstones and tree nodes).
@@ -39,14 +45,19 @@ type Table = BTreeMap<Box<[u8]>, Option<Box<[u8]>>>;
 /// independently bounded caches. A single batch must fit this memory bound.
 #[derive(Clone, Debug)]
 pub struct MemtableOptions {
+    /// Memory for changes that no checkpoint holds yet. Writers wait when it is
+    /// full.
     pub max_memory_bytes: usize,
+    /// Longest log. Writers wait when it is full.
     pub max_wal_bytes: u64,
+    /// Largest value.
     pub max_value_bytes: usize,
     /// Maximum dirty age before the worker starts a checkpoint. An in-progress
     /// operation or slow filesystem can delay completion beyond this interval.
     pub flush_interval: Duration,
     /// Bounds SAC reads and checkpoint construction, separately from the overlay.
     pub limits: Limits,
+    /// Zstandard level of checkpoints.
     pub compression_level: i32,
 }
 impl Default for MemtableOptions {
@@ -84,8 +95,18 @@ impl MemtableOptions {
 /// 1024 mutations are accepted per call; repeated keys use their last mutation.
 #[derive(Clone, Copy, Debug)]
 pub enum Mutation<'a> {
-    Put { key: &'a [u8], value: &'a [u8] },
-    Delete { key: &'a [u8] },
+    /// Set a value.
+    Put {
+        /// The key.
+        key: &'a [u8],
+        /// The new value.
+        value: &'a [u8],
+    },
+    /// Remove a key. A key that is absent stays so.
+    Delete {
+        /// The key.
+        key: &'a [u8],
+    },
 }
 impl<'a> Mutation<'a> {
     fn parts(self) -> (&'a [u8], Option<&'a [u8]>) {
@@ -96,24 +117,44 @@ impl<'a> Mutation<'a> {
     }
 }
 
+/// The state of a store and what it has done since it was opened.
 #[derive(Clone, Debug, Default)]
 pub struct MemtableStatistics {
+    /// Keys that have a value.
     pub live_entries: u64,
+    /// Bytes of all values.
     pub logical_bytes: u64,
+    /// Changes that no checkpoint holds yet.
     pub pending_entries: usize,
+    /// Memory of these changes.
     pub pending_memory_bytes: usize,
     /// Retained record bytes plus one header. A second segment adds one fixed
     /// 64-byte header on disk while a successor is prepared or in use.
     pub wal_bytes: u64,
+    /// Memory of the changes that arrive now.
     pub active_memory_bytes: usize,
+    /// Memory of the changes that a checkpoint is writing.
     pub immutable_memory_bytes: usize,
+    /// Changes that a checkpoint is writing.
     pub immutable_entries: usize,
+    /// Whether a checkpoint is being written.
     pub flush_in_progress: bool,
+    /// How often a writer waited for a checkpoint.
     pub backpressure_waits: u64,
+    /// Number of the latest change.
     pub sequence: u64,
+    /// Number of the latest change in a checkpoint.
     pub checkpoint_sequence: u64,
+    /// Checkpoints so far.
     pub checkpoints: u64,
+    /// Compactions so far.
+    pub compactions: u64,
+    /// Length of the file, without its logs. Each checkpoint adds to it, and
+    /// [`compact`](MemtableStore::compact) removes what is not used any more.
+    pub file_bytes: u64,
+    /// Batches that opening restored from the log.
     pub recovered_batches: u64,
+    /// Bytes of an incomplete last record that opening discarded.
     pub discarded_tail_bytes: u64,
     /// Cumulative wall-clock attribution since open. Timings overlap between
     /// foreground and worker threads; they must not be added as process time.
@@ -128,22 +169,39 @@ pub struct MemtableStatistics {
 /// defined by `PublicationStatistics`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MemtableIoStatistics {
+    /// Batches written to the log.
     pub wal_batches: u64,
+    /// Time to encode batches.
     pub wal_prepare_total_ns: u64,
+    /// Time to flush the log.
     pub wal_sync_total_ns: u64,
+    /// Longest flush of the log.
     pub wal_sync_max_ns: u64,
+    /// Time to apply batches after their flush.
     pub wal_finish_total_ns: u64,
+    /// Time to check batches before they are written.
     pub write_prepare_total_ns: u64,
+    /// Time that writers waited for each other.
     pub wal_gate_wait_total_ns: u64,
+    /// Time that writers waited for a checkpoint.
     pub admission_wait_total_ns: u64,
+    /// Time to prepare the next log.
     pub successor_prepare_total_ns: u64,
+    /// Time to flush the next log.
     pub successor_sync_total_ns: u64,
+    /// Time to flush the directory entry of the next log.
     pub successor_directory_sync_total_ns: u64,
+    /// Time to switch to the next log.
     pub handoff_wait_total_ns: u64,
+    /// Time to write the changes of a checkpoint.
     pub checkpoint_materialize_total_ns: u64,
+    /// Time to publish checkpoints.
     pub checkpoint_publish_total_ns: u64,
+    /// Time to pin checkpoints for reading.
     pub checkpoint_pin_total_ns: u64,
+    /// Time to retire logs that a checkpoint replaced.
     pub checkpoint_retire_total_ns: u64,
+    /// Publications of the underlying file.
     pub native_publication: super::PublicationStatistics,
 }
 
@@ -166,12 +224,50 @@ struct Frozen {
     table: Table,
     sequence: u64,
     memory: usize,
+    totals: Totals,
+}
+/// What a store holds after a change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Totals {
+    entries: u64,
+    logical_bytes: u64,
+}
+impl Totals {
+    /// Replace a value of length `old` by one of length `new`. `None` is no value.
+    fn replace(&mut self, old: Option<u64>, new: Option<u64>) -> Result<()> {
+        if let Some(old) = old {
+            self.entries = self
+                .entries
+                .checked_sub(1)
+                .ok_or_else(|| corrupt("memtable entry total"))?;
+            self.logical_bytes = self
+                .logical_bytes
+                .checked_sub(old)
+                .ok_or_else(|| corrupt("memtable byte total"))?;
+        }
+        if let Some(new) = new {
+            self.entries = self
+                .entries
+                .checked_add(1)
+                .ok_or(Error::Limit("memtable entries"))?;
+            self.logical_bytes = self
+                .logical_bytes
+                .checked_add(new)
+                .ok_or(Error::Limit("memtable logical bytes"))?;
+        }
+        Ok(())
+    }
+    fn check(self, limits: &Limits) -> Result<()> {
+        if self.entries > limits.max_entries || self.logical_bytes > limits.max_logical_bytes {
+            return Err(Error::Limit("memtable collection"));
+        }
+        Ok(())
+    }
 }
 struct State {
     #[cfg(test)]
     fault: Option<Fault>,
-    base: Arc<NativeReader>,
-    snapshot: ObjectRef,
+    base: Arc<Base>,
     pending: Table,
     frozen: Option<Arc<Frozen>>,
     stats: MemtableStatistics,
@@ -180,14 +276,79 @@ struct State {
     stop: bool,
     options: MemtableOptions,
 }
+
+enum CommitStatus {
+    Waiting,
+    Promoted,
+    Done(Result<u64>),
+}
+
+struct CommitItem {
+    batch: Mutex<Option<Table>>,
+    incoming: usize,
+    payload_bytes: u64,
+    status: Mutex<CommitStatus>,
+    done: Condvar,
+}
+
+#[derive(Default)]
+struct CommitQueue {
+    leader_active: bool,
+    waiting: VecDeque<Arc<CommitItem>>,
+}
+
+struct LeaderGuard<'a> {
+    queue: &'a Mutex<CommitQueue>,
+    /// The item of the leader itself, if it has one.
+    own: Option<&'a Arc<CommitItem>>,
+}
+
+impl Drop for LeaderGuard<'_> {
+    fn drop(&mut self) {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        // Nobody waits for the item of a leader that returns early. Promoting
+        // it would leave the other writers without a leader.
+        if let Some(own) = self.own {
+            q.waiting.retain(|item| !Arc::ptr_eq(item, own));
+        }
+        if let Some(next) = q.waiting.front().cloned() {
+            let mut status = next.status.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*status, CommitStatus::Waiting) {
+                *status = CommitStatus::Promoted;
+                next.done.notify_one();
+                return;
+            }
+        }
+        q.leader_active = false;
+    }
+}
+
+/// An item that a leader took from the queue. Its writer waits for a result, so
+/// it gets one on every way out: `Poisoned` if the leader did not set another,
+/// because the outcome of the write is then not known.
+struct Admitted(Option<Arc<CommitItem>>);
+impl Admitted {
+    fn complete(mut self, result: Result<u64>) {
+        if let Some(item) = self.0.take() {
+            item.complete(result);
+        }
+    }
+}
+impl Drop for Admitted {
+    fn drop(&mut self) {
+        if let Some(item) = self.0.take() {
+            item.complete(Err(Error::Poisoned));
+        }
+    }
+}
 struct Wal {
-    file: File,
+    file: FileLock,
     primary: PathBuf,
     id: [u8; 16],
     bytes: u64,
 }
 struct PreparedWal {
-    file: File,
+    file: FileLock,
     primary: PathBuf,
     next: PathBuf,
 }
@@ -217,16 +378,26 @@ enum Stage {
 #[cfg(test)]
 type StageHook = Box<dyn Fn(Stage) + Send + Sync>;
 struct Shared {
+    commit_queue: Mutex<CommitQueue>,
     state: Mutex<State>,
-    // Lock order is WAL then state. State is never held for durability barriers
-    // or base reads. The WAL gate serializes foreground sync but is released
-    // during SAC publication and successor file/namespace synchronization.
+    // Lock order is WAL then state (commit_queue is never held across WAL/state).
+    // State is never held for durability barriers or base reads. The WAL gate
+    // serializes foreground sync and group commit, and is released during SAC
+    // publication and successor file/namespace synchronization.
     wal: Mutex<Wal>,
     checkpoint: Mutex<Checkpoint>,
+    // Held from the start of a checkpoint until readers use it, and while a
+    // compaction replaces the file. Taken before all other locks.
+    maintenance: Mutex<()>,
+    // One compaction at a time. Taken before `maintenance`.
+    compaction: Mutex<()>,
     path: PathBuf,
     wake: Condvar,
     #[cfg(test)]
     hook: Mutex<Option<StageHook>>,
+    /// Runs after each log flush, with the log locked.
+    #[cfg(test)]
+    synced: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 /// Thread-safe byte-key/value storage with synchronous WAL acknowledgment.
@@ -246,6 +417,8 @@ pub struct MemtableStore {
     worker: Option<JoinHandle<()>>,
 }
 impl MemtableStore {
+    /// Create a store. Its log lies beside the file. The incarnation must be
+    /// new and random.
     pub fn create(
         path: impl AsRef<Path>,
         incarnation: [u8; 16],
@@ -260,7 +433,8 @@ impl MemtableStore {
         }
         let directory =
             ArchiveBuilder::with_limits(&mut store, options.limits.clone()).finish_directory()?;
-        let snapshot = checkpoint_snapshot(&mut store, directory, incarnation, 0)?;
+        let snapshot =
+            checkpoint_snapshot(&mut store, directory, incarnation, 0, Totals::default())?;
         store.publish(snapshot)?;
         let mut file = private_wal(&primary)?;
         file.write_all(&wal_header(incarnation, 0))?;
@@ -297,21 +471,31 @@ impl MemtableStore {
             true,
             Some(&|store| {
                 let snapshot = store.reader.snapshot().ok_or(Error::Missing)?;
-                let (_, id, sequence, _, _, legacy) = admit_checkpoint(store, snapshot, &options)?;
+                let Admission {
+                    id,
+                    sequence,
+                    legacy,
+                    ..
+                } = admit_checkpoint(store, snapshot, &options)?;
                 validate_logs(&wal_path(&store.path), id, sequence, legacy, &options).map(|_| ())
             }),
         )?;
         store.set_compression_level(options.compression_level);
         let snapshot = store.reader.snapshot().ok_or(Error::Missing)?;
-        let (directory, id, sequence, entries, logical_bytes, legacy) =
-            admit_checkpoint(&store, snapshot, &options)?;
+        let Admission {
+            directory,
+            id,
+            sequence,
+            totals,
+            legacy,
+        } = admit_checkpoint(&store, snapshot, &options)?;
         let primary = wal_path(&store.path);
         let logs = validate_logs(&primary, id, sequence, legacy, &options)?;
         let stats = MemtableStatistics {
             sequence,
             checkpoint_sequence: sequence,
-            live_entries: entries,
-            logical_bytes,
+            live_entries: totals.entries,
+            logical_bytes: totals.logical_bytes,
             discarded_tail_bytes: logs.iter().map(|log| log.length - log.end).sum(),
             ..Default::default()
         };
@@ -321,7 +505,8 @@ impl MemtableStore {
             id,
             options: options.clone(),
         };
-        let mut state = State::new(Arc::new(checkpoint.store.pin()?), snapshot, stats, options);
+        let base = Base::new(checkpoint.store.pin()?, snapshot, directory);
+        let mut state = State::new(base, stats, options);
         for log in &logs {
             let mut file = log.file.try_clone()?;
             verify_file_path(&file, &log.path)?;
@@ -355,22 +540,22 @@ impl MemtableStore {
                 checkpoint.directory,
                 id,
                 state.stats.sequence,
+                state.totals(),
             )?;
             checkpoint.store.publish(snapshot)?;
-            state.snapshot = snapshot;
-            state.base = Arc::new(checkpoint.store.pin()?);
+            state.base = Base::new(checkpoint.store.pin()?, snapshot, checkpoint.directory);
         }
         // Normalize only after complete replay. Promote an empty next segment
         // FIRST. A crash before/after rename sees either both replayable logs,
         // or the new header-only primary, never an old prefix with a gap.
         let next = next_wal_path(&primary);
-        let mut replacement = tempfile::Builder::new()
+        let (file, temp) = tempfile::Builder::new()
             .prefix(".sac-memtable-wal-")
-            .tempfile_in(primary.parent().unwrap())?;
-        lock_data(replacement.as_file())?;
-        replacement.write_all(&wal_header(id, state.stats.sequence))?;
-        durable(replacement.as_file())?;
-        let (file, temp) = replacement.into_parts();
+            .tempfile_in(primary.parent().unwrap())?
+            .into_parts();
+        let mut file = FileLock::data(file)?;
+        file.write_all(&wal_header(id, state.stats.sequence))?;
+        durable(&file)?;
         std::fs::rename(&temp, &next)?;
         sync_parent(&next)?;
         std::fs::rename(&next, &primary)?;
@@ -394,24 +579,26 @@ impl MemtableStore {
         snapshot: ObjectRef,
         stats: MemtableStatistics,
     ) -> Result<Self> {
-        let state = State::new(
-            Arc::new(checkpoint.store.pin()?),
-            snapshot,
-            stats,
-            checkpoint.options.clone(),
-        );
+        let base = Base::new(checkpoint.store.pin()?, snapshot, checkpoint.directory);
+        let state = State::new(base, stats, checkpoint.options.clone());
         Self::start_with_state(checkpoint, wal, state)
     }
-    fn start_with_state(checkpoint: Checkpoint, wal: Wal, state: State) -> Result<Self> {
+    fn start_with_state(checkpoint: Checkpoint, wal: Wal, mut state: State) -> Result<Self> {
+        state.stats.file_bytes = checkpoint.store.file_len();
         let path = checkpoint.store.path.clone();
         let shared = Arc::new(Shared {
+            commit_queue: Mutex::new(CommitQueue::default()),
             state: Mutex::new(state),
             wal: Mutex::new(wal),
             checkpoint: Mutex::new(checkpoint),
+            maintenance: Mutex::default(),
+            compaction: Mutex::default(),
             wake: Condvar::new(),
             path,
             #[cfg(test)]
             hook: Mutex::new(None),
+            #[cfg(test)]
+            synced: Mutex::new(None),
         });
         let background = shared.clone();
         let worker = thread::Builder::new()
@@ -431,6 +618,7 @@ impl MemtableStore {
     fn state(&self) -> Result<MutexGuard<'_, State>> {
         self.shared.state.lock().map_err(|_| Error::Poisoned)
     }
+    /// The value of a key.
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         check_key(key)?;
         let state = self.state()?;
@@ -439,20 +627,50 @@ impl MemtableStore {
             return Ok(value.as_ref().map(|bytes| bytes.to_vec()));
         }
         let base = state.base.clone();
-        let snapshot = state.snapshot;
-        let options = state.options.clone();
+        let (maximum, limits) = (state.options.max_value_bytes, state.options.limits.clone());
         drop(state);
-        let archive = ArchiveReader::open(base.as_ref(), snapshot, options.limits)?;
-        Ok(archive
-            .read_file_bounded(&key_path(key), options.max_value_bytes)?
-            .map(|(_, bytes)| bytes))
+        base.get(key, maximum, &limits)
     }
+    /// The content at this moment, for scans and for reads that belong together.
+    /// It copies references to the changes that no checkpoint holds yet, and
+    /// neither keys, values nor stored pages.
+    pub fn snapshot(&self) -> Result<MemtableSnapshot> {
+        let state = self.state()?;
+        state.healthy()?;
+        let pending = state.pending.clone();
+        let frozen = state.frozen.clone();
+        let view = MemtableSnapshot {
+            base: state.base.clone(),
+            changes: Table::new(),
+            entries: state.stats.live_entries,
+            logical_bytes: state.stats.logical_bytes,
+            sequence: state.stats.sequence,
+            maximum: state.options.max_value_bytes,
+            limits: state.options.limits.clone(),
+        };
+        drop(state);
+        let changes = match frozen {
+            Some(frozen) => {
+                let mut changes = frozen.table.clone();
+                changes.extend(pending);
+                changes
+            }
+            None => pending,
+        };
+        Ok(MemtableSnapshot { changes, ..view })
+    }
+    /// Set a value and return the number of the change. It is durable when this
+    /// returns.
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<u64> {
         self.write_batch(&[Mutation::Put { key, value }])
     }
+    /// Remove a key and return the number of the change. It is durable when
+    /// this returns.
     pub fn delete(&self, key: &[u8]) -> Result<u64> {
         self.write_batch(&[Mutation::Delete { key }])
     }
+    /// Apply several changes as one: after a crash, all of them are there or
+    /// none.
     pub fn write_batch(&self, mutations: &[Mutation<'_>]) -> Result<u64> {
         let options = {
             let state = self.state()?;
@@ -482,6 +700,90 @@ impl MemtableStore {
         {
             return Err(Error::Limit("memtable WAL record bytes"));
         }
+        if mutations.is_empty() {
+            let state = self.state()?;
+            state.healthy()?;
+            return Ok(state.stats.sequence);
+        }
+        let mut batch = Table::new();
+        for mutation in mutations {
+            let (key, value) = mutation.parts();
+            batch.insert(key.into(), value.map(Into::into));
+        }
+        let payload_bytes: u64 = batch
+            .iter()
+            .map(|(k, v)| (13 + k.len() + v.as_ref().map_or(0, |v| v.len())) as u64)
+            .sum();
+        let uncontended = {
+            let mut queue = self
+                .shared
+                .commit_queue
+                .lock()
+                .map_err(|_| Error::Poisoned)?;
+            if !queue.leader_active && queue.waiting.is_empty() {
+                queue.leader_active = true;
+                true
+            } else {
+                false
+            }
+        };
+        if uncontended {
+            return self.commit_uncontended(&options, batch, incoming, payload_bytes);
+        }
+        let item = Arc::new(CommitItem {
+            batch: Mutex::new(Some(batch)),
+            incoming,
+            payload_bytes,
+            status: Mutex::new(CommitStatus::Waiting),
+            done: Condvar::new(),
+        });
+        let is_leader = {
+            let mut queue = self
+                .shared
+                .commit_queue
+                .lock()
+                .map_err(|_| Error::Poisoned)?;
+            queue.waiting.push_back(item.clone());
+            if !queue.leader_active {
+                queue.leader_active = true;
+                true
+            } else {
+                false
+            }
+        };
+        if !is_leader {
+            let mut status = item.status.lock().map_err(|_| Error::Poisoned)?;
+            loop {
+                match std::mem::replace(&mut *status, CommitStatus::Waiting) {
+                    CommitStatus::Done(result) => return result,
+                    CommitStatus::Promoted => {
+                        drop(status);
+                        break;
+                    }
+                    CommitStatus::Waiting => {
+                        status = item.done.wait(status).map_err(|_| Error::Poisoned)?;
+                    }
+                }
+            }
+        }
+        self.run_group_commit(&options, &item)
+    }
+
+    /// Zero-scaffolding fast path when no other writer is active or waiting.
+    /// If concurrent writers arrive before WAL submission, seamlessly promotes
+    /// into [`Self::run_group_commit`] to coalesce all waiting batches into one
+    /// durability barrier.
+    fn commit_uncontended(
+        &self,
+        options: &MemtableOptions,
+        batch: Table,
+        incoming: usize,
+        payload_bytes: u64,
+    ) -> Result<u64> {
+        let guard = LeaderGuard {
+            queue: &self.shared.commit_queue,
+            own: None,
+        };
         loop {
             let gate_start = Instant::now();
             let mut wal = self.shared.wal.lock().map_err(|_| Error::Poisoned)?;
@@ -492,17 +794,47 @@ impl MemtableStore {
                 .io
                 .wal_gate_wait_total_ns
                 .saturating_add(gate_ns);
-            state.healthy()?;
-            if mutations.is_empty() {
-                return Ok(state.stats.sequence);
+            if let Err(error) = state.healthy() {
+                drop(state);
+                drop(wal);
+                self.fail_queued(&error);
+                return Err(error);
+            }
+            // If peers arrived while we waited for locks, coalesce with them.
+            let peers_waiting = {
+                let queue = self
+                    .shared
+                    .commit_queue
+                    .lock()
+                    .map_err(|_| Error::Poisoned)?;
+                !queue.waiting.is_empty()
+            };
+            if peers_waiting {
+                drop(state);
+                drop(wal);
+                let item = Arc::new(CommitItem {
+                    batch: Mutex::new(Some(batch)),
+                    incoming,
+                    payload_bytes,
+                    status: Mutex::new(CommitStatus::Waiting),
+                    done: Condvar::new(),
+                });
+                {
+                    let mut queue = self
+                        .shared
+                        .commit_queue
+                        .lock()
+                        .map_err(|_| Error::Poisoned)?;
+                    queue.waiting.push_front(item.clone());
+                }
+                // Transfer leader ownership directly to `run_group_commit`
+                // without releasing `leader_active`.
+                std::mem::forget(guard);
+                return self.run_group_commit(options, &item);
             }
             if state.stats.pending_memory_bytes.saturating_add(incoming) > options.max_memory_bytes
-                || state.stats.wal_bytes + RECORD_OVERHEAD + payload_bound as u64
-                    > options.max_wal_bytes
+                || state.stats.wal_bytes + RECORD_OVERHEAD + payload_bytes > options.max_wal_bytes
             {
-                // An existing immutable generation already promises capacity
-                // retirement. Do not turn a temporary wait into a second flush
-                // of newer active writes; reassess admission after retirement.
                 if !state.stats.flush_in_progress {
                     state.requested = state.requested.max(state.stats.sequence);
                 }
@@ -516,29 +848,46 @@ impl MemtableStore {
                     .io
                     .admission_wait_total_ns
                     .saturating_add(elapsed_ns(wait_start));
-                state.healthy()?;
+                if let Err(error) = state.healthy() {
+                    drop(state);
+                    self.fail_queued(&error);
+                    return Err(error);
+                }
                 drop(state);
                 continue;
             }
-            let sequence = state
+            let seq = state
                 .stats
                 .sequence
                 .checked_add(1)
                 .ok_or(Error::Limit("memtable sequence"))?;
-            drop(state);
-            let prepare_start = Instant::now();
-            let mut batch = Table::new();
-            for mutation in mutations {
-                let (key, value) = mutation.parts();
-                batch.insert(key.into(), value.map(Into::into));
+            let base = state.base.clone();
+            let limits = state.options.limits.clone();
+            let mut totals = state.totals();
+            // Take the lengths that the tables know with the state locked, and
+            // read the others from the file without it.
+            let single: Option<Option<u64>>;
+            let mut several = Vec::new();
+            if batch.len() == 1 {
+                single = batch.keys().next().and_then(|key| state.length(key));
+            } else {
+                single = None;
+                several.extend(batch.keys().map(|key| state.length(key)));
             }
-            // The WAL mutex serializes writers and generation handoff. Base
-            // lookups and the durability barrier never hold the read-state lock.
-            let view = self.state()?.totals_view(&batch);
-            let totals = view.calculate(&batch)?;
+            drop(state);
+
+            let prepare_start = Instant::now();
+            for (index, (key, value)) in batch.iter().enumerate() {
+                let old = match several.get(index).copied().unwrap_or(single) {
+                    Some(length) => length,
+                    None => base.length(key, &limits)?,
+                };
+                totals.replace(old, value.as_ref().map(|value| value.len() as u64))?;
+            }
+            totals.check(&limits)?;
             let prepare_ns = elapsed_ns(prepare_start);
             let before = wal.bytes;
-            let timing = match wal.append(sequence, &batch, &self.shared) {
+            let timing = match wal.append_group(&[(seq, &batch)], &self.shared) {
                 Ok(timing) => timing,
                 Err(error) => {
                     self.shared.poison(error.to_string());
@@ -549,7 +898,7 @@ impl MemtableStore {
             state.healthy()?;
             let previous_bytes = state.stats.wal_bytes;
             state.apply(batch, totals);
-            state.stats.sequence = sequence;
+            state.stats.sequence = seq;
             state.stats.wal_bytes = previous_bytes + wal.bytes - before;
             let io = &mut state.stats.io;
             io.wal_batches = io.wal_batches.saturating_add(1);
@@ -562,7 +911,256 @@ impl MemtableStore {
                 state.dirty_since = Some(Instant::now());
             }
             self.shared.wake.notify_all();
-            return Ok(sequence);
+            drop(state);
+            drop(wal);
+            return Ok(seq);
+        }
+    }
+
+    /// Execute one group-commit round as the active leader, coalescing all
+    /// currently queued batches that fit admission bounds into one WAL
+    /// durability barrier while preserving per-batch sequence numbers and
+    /// atomic WAL records.
+    fn run_group_commit(&self, options: &MemtableOptions, own: &Arc<CommitItem>) -> Result<u64> {
+        let _guard = LeaderGuard {
+            queue: &self.shared.commit_queue,
+            own: Some(own),
+        };
+        loop {
+            let gate_start = Instant::now();
+            let mut wal = self.shared.wal.lock().map_err(|_| Error::Poisoned)?;
+            let gate_ns = elapsed_ns(gate_start);
+            let mut state = self.state()?;
+            state.stats.io.wal_gate_wait_total_ns = state
+                .stats
+                .io
+                .wal_gate_wait_total_ns
+                .saturating_add(gate_ns);
+            if let Err(error) = state.healthy() {
+                drop(state);
+                drop(wal);
+                self.fail_queued(&error);
+                return Err(error);
+            }
+            // Peek the front waiter (which may be `own` or an earlier promoted item).
+            let head = {
+                let queue = self
+                    .shared
+                    .commit_queue
+                    .lock()
+                    .map_err(|_| Error::Poisoned)?;
+                queue.waiting.front().cloned()
+            };
+            let Some(head) = head else {
+                // `own` was already completed by an earlier leader before promotion.
+                drop(state);
+                drop(wal);
+                let mut status = own.status.lock().map_err(|_| Error::Poisoned)?;
+                if let CommitStatus::Done(result) =
+                    std::mem::replace(&mut *status, CommitStatus::Waiting)
+                {
+                    return result;
+                }
+                return Err(Error::Poisoned);
+            };
+            if state
+                .stats
+                .pending_memory_bytes
+                .saturating_add(head.incoming)
+                > options.max_memory_bytes
+                || state.stats.wal_bytes + RECORD_OVERHEAD + head.payload_bytes
+                    > options.max_wal_bytes
+            {
+                if !state.stats.flush_in_progress {
+                    state.requested = state.requested.max(state.stats.sequence);
+                }
+                state.stats.backpressure_waits += 1;
+                self.shared.wake.notify_all();
+                drop(wal);
+                let wait_start = Instant::now();
+                state = self.shared.wake.wait(state).map_err(|_| Error::Poisoned)?;
+                state.stats.io.admission_wait_total_ns = state
+                    .stats
+                    .io
+                    .admission_wait_total_ns
+                    .saturating_add(elapsed_ns(wait_start));
+                if let Err(error) = state.healthy() {
+                    drop(state);
+                    self.fail_queued(&error);
+                    return Err(error);
+                }
+                drop(state);
+                continue;
+            }
+            // Admit `head` plus any additional queued batches that fit within
+            // active memory and WAL budgets.
+            let mut admitted: Vec<(Admitted, Table)> = Vec::new();
+            let mut running_mem = state.stats.pending_memory_bytes;
+            let mut running_wal = state.stats.wal_bytes;
+            let mut next_seq = state.stats.sequence;
+            let mut own_limit_err = false;
+            {
+                let mut queue = self
+                    .shared
+                    .commit_queue
+                    .lock()
+                    .map_err(|_| Error::Poisoned)?;
+                while let Some(front) = queue.waiting.front() {
+                    let mem_after = running_mem.saturating_add(front.incoming);
+                    let wal_after = running_wal + RECORD_OVERHEAD + front.payload_bytes;
+                    if !admitted.is_empty()
+                        && (mem_after > options.max_memory_bytes
+                            || wal_after > options.max_wal_bytes)
+                    {
+                        break;
+                    }
+                    let Some(seq) = next_seq.checked_add(1) else {
+                        if admitted.is_empty() {
+                            let item = queue.waiting.pop_front().unwrap();
+                            item.complete(Err(Error::Limit("memtable sequence")));
+                            if Arc::ptr_eq(&item, own) {
+                                own_limit_err = true;
+                            }
+                        }
+                        break;
+                    };
+                    let item = queue.waiting.pop_front().unwrap();
+                    let batch = item.batch.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    let item = Admitted(Some(item));
+                    let Some(batch) = batch else {
+                        continue;
+                    };
+                    running_mem = mem_after;
+                    running_wal = wal_after;
+                    next_seq = seq;
+                    admitted.push((item, batch));
+                }
+            }
+            if own_limit_err {
+                drop(state);
+                drop(wal);
+                return Err(Error::Limit("memtable sequence"));
+            }
+            if admitted.is_empty() {
+                drop(state);
+                drop(wal);
+                continue;
+            }
+            let base = state.base.clone();
+            let limits = state.options.limits.clone();
+            let mut totals = state.totals();
+            // Take the lengths that the tables know for every key of the group
+            // with the state locked. File reads and the flush happen without it.
+            let mut lengths: BTreeMap<Arc<[u8]>, Option<u64>> = BTreeMap::new();
+            for (_, batch) in &admitted {
+                for key in batch.keys() {
+                    if !lengths.contains_key(key)
+                        && let Some(length) = state.length(key)
+                    {
+                        lengths.insert(key.clone(), length);
+                    }
+                }
+            }
+            drop(state);
+
+            let prepare_start = Instant::now();
+            // Calculate per-batch totals sequentially across the group. If an
+            // individual batch hits collection limits, reject ONLY that batch
+            // without poisoning the store or aborting valid peer batches.
+            let mut valid: Vec<(Admitted, Table, u64, Totals)> = Vec::with_capacity(admitted.len());
+            let mut group_seq = next_seq - admitted.len() as u64;
+            for (item, batch) in admitted {
+                let mut next = totals;
+                let checked = batch
+                    .iter()
+                    .try_for_each(|(key, value)| {
+                        let old = match lengths.get(key) {
+                            Some(length) => *length,
+                            None => base.length(key, &limits)?,
+                        };
+                        next.replace(old, value.as_ref().map(|value| value.len() as u64))
+                    })
+                    .and_then(|()| next.check(&limits));
+                if let Err(error) = checked {
+                    item.complete(Err(error));
+                    continue;
+                }
+                totals = next;
+                for (key, value) in &batch {
+                    lengths.insert(key.clone(), value.as_ref().map(|value| value.len() as u64));
+                }
+                group_seq += 1;
+                valid.push((item, batch, group_seq, totals));
+            }
+            let prepare_ns = elapsed_ns(prepare_start);
+            if !valid.is_empty() {
+                let before = wal.bytes;
+                let batches_ref: Vec<(u64, &Table)> =
+                    valid.iter().map(|(_, b, seq, _)| (*seq, b)).collect();
+                let timing = match wal.append_group(&batches_ref, &self.shared) {
+                    Ok(timing) => timing,
+                    Err(error) => {
+                        // The other writers of the group get `Poisoned`, and
+                        // the leader the cause.
+                        self.shared.poison(error.to_string());
+                        return Err(error);
+                    }
+                };
+                // A checkpoint can have failed during the flush.
+                let mut state = self.state()?;
+                state.healthy()?;
+                let previous_bytes = state.stats.wal_bytes;
+                let batch_count = valid.len() as u64;
+                let last_seq = valid.last().unwrap().2;
+                let mut results = Vec::with_capacity(valid.len());
+                for (item, batch, seq, totals) in valid {
+                    state.apply(batch, totals);
+                    results.push((item, seq));
+                }
+                state.stats.sequence = last_seq;
+                state.stats.wal_bytes = previous_bytes + wal.bytes - before;
+                let io = &mut state.stats.io;
+                io.wal_batches = io.wal_batches.saturating_add(batch_count);
+                io.write_prepare_total_ns = io.write_prepare_total_ns.saturating_add(prepare_ns);
+                io.wal_prepare_total_ns = io.wal_prepare_total_ns.saturating_add(timing.prepare_ns);
+                io.wal_sync_total_ns = io.wal_sync_total_ns.saturating_add(timing.sync_ns);
+                io.wal_sync_max_ns = io.wal_sync_max_ns.max(timing.sync_ns);
+                io.wal_finish_total_ns = io.wal_finish_total_ns.saturating_add(timing.finish_ns);
+                if state.dirty_since.is_none() {
+                    state.dirty_since = Some(Instant::now());
+                }
+                self.shared.wake.notify_all();
+                drop(state);
+                drop(wal);
+                for (item, seq) in results {
+                    item.complete(Ok(seq));
+                }
+            } else {
+                drop(wal);
+            }
+            // Check whether our own item was completed in this round.
+            let mut status = own.status.lock().map_err(|_| Error::Poisoned)?;
+            if let CommitStatus::Done(result) =
+                std::mem::replace(&mut *status, CommitStatus::Waiting)
+            {
+                return result;
+            }
+            // Otherwise `own` was behind a backpressure boundary; loop and lead again.
+        }
+    }
+
+    fn fail_queued(&self, error: &Error) {
+        let mut queue = self
+            .shared
+            .commit_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        while let Some(item) = queue.waiting.pop_front() {
+            let err = match error {
+                Error::Poisoned => Error::Poisoned,
+                other => Error::Io(std::io::Error::other(other.to_string())),
+            };
+            item.complete(Err(err));
         }
     }
     /// Schedule a background checkpoint and return the accepted watermark it
@@ -588,14 +1186,16 @@ impl MemtableStore {
             state = self.shared.wake.wait(state).map_err(|_| Error::Poisoned)?;
         }
     }
+    /// The state of the store and what it has done.
     pub fn statistics(&self) -> Result<MemtableStatistics> {
         let state = self.state()?;
         let mut stats = state.stats.clone();
         let base = state.base.clone();
         drop(state);
-        stats.io.native_publication = base.publication_statistics();
+        stats.io.native_publication = base.reader.publication_statistics();
         Ok(stats)
     }
+    /// Write a last checkpoint and close the store.
     pub fn close(mut self) -> Result<()> {
         let result = self.flush();
         self.stop_worker();
@@ -649,17 +1249,11 @@ impl State {
         // batch against active + immutable memory before any allocation.
         self.options.max_memory_bytes - self.options.max_memory_bytes / 8
     }
-    fn new(
-        base: Arc<NativeReader>,
-        snapshot: ObjectRef,
-        stats: MemtableStatistics,
-        options: MemtableOptions,
-    ) -> Self {
+    fn new(base: Arc<Base>, stats: MemtableStatistics, options: MemtableOptions) -> Self {
         Self {
             #[cfg(test)]
             fault: None,
             base,
-            snapshot,
             pending: Table::new(),
             frozen: None,
             stats,
@@ -676,31 +1270,38 @@ impl State {
             Ok(())
         }
     }
-    fn lookup(&self, key: &[u8]) -> Option<&Option<Box<[u8]>>> {
+    fn totals(&self) -> Totals {
+        Totals {
+            entries: self.stats.live_entries,
+            logical_bytes: self.stats.logical_bytes,
+        }
+    }
+    /// The length of a value as far as it is known without reading the file.
+    fn length(&self, key: &[u8]) -> Option<Option<u64>> {
+        match self.lookup(key) {
+            Some(value) => Some(value.as_ref().map(|value| value.len() as u64)),
+            None => self.base.is_empty().then_some(None),
+        }
+    }
+    fn lookup(&self, key: &[u8]) -> Option<&Option<Arc<[u8]>>> {
         self.pending
             .get(key)
             .or_else(|| self.frozen.as_ref().and_then(|f| f.table.get(key)))
     }
-    fn totals_view(&self, batch: &Table) -> TotalsView {
-        TotalsView {
-            base: self.base.clone(),
-            snapshot: self.snapshot,
-            limits: self.options.limits.clone(),
-            entries: self.stats.live_entries,
-            bytes: self.stats.logical_bytes,
-            old: batch
-                .keys()
-                .map(|key| {
-                    self.lookup(key.as_ref())
-                        .map(|value| value.as_ref().map(|v| v.len() as u64))
-                })
-                .collect(),
+    fn batch_totals(&self, batch: &Table) -> Result<Totals> {
+        let limits = &self.options.limits;
+        let mut totals = self.totals();
+        for (key, value) in batch {
+            let old = match self.length(key) {
+                Some(length) => length,
+                None => self.base.length(key, limits)?,
+            };
+            totals.replace(old, value.as_ref().map(|value| value.len() as u64))?;
         }
+        totals.check(limits)?;
+        Ok(totals)
     }
-    fn batch_totals(&self, batch: &Table) -> Result<(u64, u64)> {
-        self.totals_view(batch).calculate(batch)
-    }
-    fn apply(&mut self, batch: Table, totals: (u64, u64)) {
+    fn apply(&mut self, batch: Table, totals: Totals) {
         for (key, value) in batch {
             let new_charge = charge(&key, value.as_deref());
             if let Some((old_key, old_value)) = self.pending.remove_entry(key.as_ref()) {
@@ -712,52 +1313,15 @@ impl State {
             self.stats.active_memory_bytes += new_charge;
         }
         self.stats.pending_entries = self.pending.len() + self.stats.immutable_entries;
-        self.stats.live_entries = totals.0;
-        self.stats.logical_bytes = totals.1;
+        self.stats.live_entries = totals.entries;
+        self.stats.logical_bytes = totals.logical_bytes;
     }
 }
-struct TotalsView {
-    base: Arc<NativeReader>,
-    snapshot: ObjectRef,
-    limits: Limits,
-    entries: u64,
-    bytes: u64,
-    old: Vec<Option<Option<u64>>>,
-}
-impl TotalsView {
-    fn calculate(self, batch: &Table) -> Result<(u64, u64)> {
-        let mut entries = self.entries;
-        let mut bytes = self.bytes;
-        let archive = ArchiveReader::open(self.base.as_ref(), self.snapshot, self.limits.clone())?;
-        for ((key, value), old) in batch.iter().zip(self.old) {
-            let old = match old {
-                Some(value) => value,
-                None => archive
-                    .lookup_shared(&key_path(key))?
-                    .map(|entry| {
-                        entry
-                            .file_length()
-                            .ok_or_else(|| corrupt("memtable expected file"))
-                    })
-                    .transpose()?,
-            };
-            if let Some(length) = old {
-                entries -= 1;
-                bytes -= length;
-            }
-            if let Some(value) = value {
-                entries = entries
-                    .checked_add(1)
-                    .ok_or(Error::Limit("memtable entries"))?;
-                bytes = bytes
-                    .checked_add(value.len() as u64)
-                    .ok_or(Error::Limit("memtable logical bytes"))?;
-            }
-        }
-        if entries > self.limits.max_entries || bytes > self.limits.max_logical_bytes {
-            return Err(Error::Limit("memtable collection"));
-        }
-        Ok((entries, bytes))
+impl CommitItem {
+    fn complete(&self, result: Result<u64>) {
+        let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        *status = CommitStatus::Done(result);
+        self.done.notify_one();
     }
 }
 
@@ -771,7 +1335,7 @@ impl Wal {
             // generation can hand off while this writer holds the WAL gate.
             .or_else(|_| verify_file_path(&self.file, &self.primary))
     }
-    fn append(&mut self, sequence: u64, batch: &Table, shared: &Shared) -> Result<WalTiming> {
+    fn append_group(&mut self, batches: &[(u64, &Table)], shared: &Shared) -> Result<WalTiming> {
         let prepare_start = Instant::now();
         // Native path identity is checked through the immutable descriptor,
         // independent of the checkpoint writer's mutex.
@@ -783,31 +1347,35 @@ impl Wal {
                 .base
                 .clone()
         };
-        verify_file_path(&base.file, &shared.path)?;
+        verify_file_path(&base.reader.file, &shared.path)?;
         self.verify_path()?;
         if self.file.metadata()?.len() != self.bytes {
             return Err(corrupt("memtable WAL length changed"));
         }
-        let payload_len: usize = batch
-            .iter()
-            .map(|(k, v)| 13 + k.len() + v.as_ref().map_or(0, |v| v.len()))
-            .sum();
-        let mut header = [0u8; 64];
-        header[..8].copy_from_slice(RECORD_MAGIC);
-        header[8..16].copy_from_slice(&sequence.to_le_bytes());
-        header[16..24].copy_from_slice(&(payload_len as u64).to_le_bytes());
-        header[24..28].copy_from_slice(&(batch.len() as u32).to_le_bytes());
-        let check = digest("sac.memtable.wal.record-header.v1", &header[..32]);
-        header[32..].copy_from_slice(&check);
         self.file.seek(SeekFrom::Start(self.bytes))?;
-        #[cfg(test)]
-        if let Err(error) = shared.fail(Fault::WalHeader) {
-            // Preserve the injected header-only crash boundary. Production
-            // gathers the header with payload slices in the first file write.
-            self.file.write_all(&header)?;
-            return Err(error);
+        let mut added_bytes = 0u64;
+        for &(sequence, batch) in batches {
+            let payload_len: usize = batch
+                .iter()
+                .map(|(k, v)| 13 + k.len() + v.as_ref().map_or(0, |v| v.len()))
+                .sum();
+            let mut header = [0u8; 64];
+            header[..8].copy_from_slice(RECORD_MAGIC);
+            header[8..16].copy_from_slice(&sequence.to_le_bytes());
+            header[16..24].copy_from_slice(&(payload_len as u64).to_le_bytes());
+            header[24..28].copy_from_slice(&(batch.len() as u32).to_le_bytes());
+            let check = digest("sac.memtable.wal.record-header.v1", &header[..32]);
+            header[32..].copy_from_slice(&check);
+            #[cfg(test)]
+            if let Err(error) = shared.fail(Fault::WalHeader) {
+                // Preserve the injected header-only crash boundary. Production
+                // gathers the header with payload slices in the first file write.
+                self.file.write_all(&header)?;
+                return Err(error);
+            }
+            wal_io::write_record(&mut self.file, &header, batch)?;
+            added_bytes += RECORD_OVERHEAD + payload_len as u64;
         }
-        wal_io::write_record(&mut self.file, &header, batch)?;
         #[cfg(test)]
         shared.fail(Fault::WalSync)?;
         let prepare_ns = elapsed_ns(prepare_start);
@@ -816,10 +1384,14 @@ impl Wal {
         let sync_ns = elapsed_ns(sync_start);
         let finish_start = Instant::now();
         #[cfg(test)]
+        if let Some(hook) = shared.synced.lock().unwrap().as_ref() {
+            hook();
+        }
+        #[cfg(test)]
         shared.fail(Fault::WalSynced)?;
         self.verify_path()?;
-        verify_file_path(&base.file, &shared.path)?;
-        self.bytes += RECORD_OVERHEAD + payload_len as u64;
+        verify_file_path(&base.reader.file, &shared.path)?;
+        self.bytes += added_bytes;
         Ok(WalTiming {
             prepare_ns,
             sync_ns,
@@ -828,7 +1400,7 @@ impl Wal {
     }
 }
 
-fn private_wal(path: &Path) -> Result<File> {
+fn private_wal(path: &Path) -> Result<FileLock> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create_new(true);
     #[cfg(unix)]
@@ -836,9 +1408,7 @@ fn private_wal(path: &Path) -> Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let file = options.open(path)?;
-    lock_data(&file)?;
-    Ok(file)
+    FileLock::data(options.open(path)?)
 }
 fn next_wal_path(primary: &Path) -> PathBuf {
     let mut name = primary.as_os_str().to_os_string();
@@ -913,17 +1483,16 @@ fn prepare_wal(shared: &Shared, base_sequence: u64) -> Result<PreparedWal> {
     }
     // Prepare and durably install the empty successor while writers continue
     // appending to the primary. No acknowledged bytes depend on a temporary name.
-    let mut prepared = tempfile::Builder::new()
+    let (file, temp) = tempfile::Builder::new()
         .prefix(".sac-memtable-wal-")
-        .tempfile_in(primary.parent().unwrap())?;
-    lock_data(prepared.as_file())?;
-    prepared.write_all(&wal_header(id, base_sequence))?;
+        .tempfile_in(primary.parent().unwrap())?
+        .into_parts();
+    let mut file = FileLock::data(file)?;
+    file.write_all(&wal_header(id, base_sequence))?;
     let sync_start = Instant::now();
-    durable(prepared.as_file())?;
+    durable(&file)?;
     let sync_ns = elapsed_ns(sync_start);
-    let file = prepared
-        .persist_noclobber(&next)
-        .map_err(|error| error.error)?;
+    temp.persist_noclobber(&next).map_err(|error| error.error)?;
     let directory_start = Instant::now();
     sync_parent(&next)?;
     let directory_ns = elapsed_ns(directory_start);
@@ -944,6 +1513,7 @@ fn prepare_wal(shared: &Shared, base_sequence: u64) -> Result<PreparedWal> {
     })
 }
 fn checkpoint_job(shared: &Shared, prepared: PreparedWal) -> Result<()> {
+    let _maintenance = shared.maintenance.lock().map_err(|_| Error::Poisoned)?;
     let PreparedWal {
         file,
         primary,
@@ -965,6 +1535,7 @@ fn checkpoint_job(shared: &Shared, prepared: PreparedWal) -> Result<()> {
             table: std::mem::take(&mut state.pending),
             sequence: state.stats.sequence,
             memory: state.stats.active_memory_bytes,
+            totals: state.totals(),
         });
         state.frozen = Some(frozen.clone());
         state.dirty_since = None;
@@ -978,9 +1549,10 @@ fn checkpoint_job(shared: &Shared, prepared: PreparedWal) -> Result<()> {
     };
     #[cfg(test)]
     shared.stage(Stage::Frozen);
-    let (snapshot, base, timing) = {
+    let (base, timing, file_bytes) = {
         let mut checkpoint = shared.checkpoint.lock().map_err(|_| Error::Poisoned)?;
-        checkpoint.publish(&frozen.table, frozen.sequence)?
+        let (base, timing) = checkpoint.publish(&frozen.table, frozen.sequence, frozen.totals)?;
+        (base, timing, checkpoint.store.file_len())
     };
     {
         let mut state = shared.state.lock().map_err(|_| Error::Poisoned)?;
@@ -1013,8 +1585,8 @@ fn checkpoint_job(shared: &Shared, prepared: PreparedWal) -> Result<()> {
     let memory = frozen.memory;
     let (retired, old_base) = {
         let mut state = shared.state.lock().map_err(|_| Error::Poisoned)?;
-        let old_base = std::mem::replace(&mut state.base, Arc::new(base));
-        state.snapshot = snapshot;
+        let old_base = std::mem::replace(&mut state.base, base);
+        state.stats.file_bytes = file_bytes;
         (state.frozen.take(), old_base)
     };
     // Deallocating a large tree and retiring the old reader's lease can take
@@ -1046,7 +1618,8 @@ impl Checkpoint {
         &mut self,
         table: &Table,
         sequence: u64,
-    ) -> Result<(ObjectRef, NativeReader, CheckpointTiming)> {
+        totals: Totals,
+    ) -> Result<(Arc<Base>, CheckpointTiming)> {
         let materialize_start = Instant::now();
         self.store.verify_current_path()?;
         let mut builder = ArchiveBuilder::from_directory(
@@ -1054,59 +1627,37 @@ impl Checkpoint {
             self.directory,
             self.options.limits.clone(),
         );
-        let mut puts = Vec::new();
-        let mut put_memory = 0usize;
+        // Reserve half the resource workspace for authenticated pages, recursion
+        // and page encoding. Value buffers stay in the overlay.
+        let maximum = self.options.limits.max_memory_bytes / 2;
+        let mut names = Vec::with_capacity(table.len().min(CHECKPOINT_BATCH));
+        let mut memory = 0usize;
         for (key, value) in table {
-            let path = key_path(key);
-            if let Some(bytes) = value {
-                let weight = bytes
-                    .len()
-                    .saturating_mul(4)
-                    .saturating_add(path[0].len().saturating_mul(4))
-                    .saturating_add(2048);
-                // Reserve half the resource workspace for authenticated pages,
-                // recursion and page encoding. Flush chunks without copying
-                // value buffers out of the overlay.
-                if !puts.is_empty()
-                    && (puts.len() == 512
-                        || put_memory.saturating_add(weight)
-                            > self.options.limits.max_memory_bytes / 2)
-                {
-                    let edits: Vec<_> = puts
-                        .iter()
-                        .map(|(name, value): &(Vec<u8>, &[u8])| (name.as_slice(), *value))
-                        .collect();
-                    builder.set_root_files_batch(&edits)?;
-                    puts.clear();
-                    put_memory = 0;
-                }
-                puts.push((path.into_iter().next().unwrap(), bytes.as_ref()));
-                put_memory += weight;
-            } else if let Err(error) = builder.remove_file(&path)
-                && !matches!(error, Error::Missing)
-            {
-                return Err(error);
+            let name = file_name(key);
+            let value = value.as_deref();
+            let weight = name
+                .len()
+                .saturating_mul(4)
+                .saturating_add(value.map_or(128, |value| value.len().saturating_mul(4) + 2048));
+            if names.len() == CHECKPOINT_BATCH || memory.saturating_add(weight) > maximum {
+                write_files(&mut builder, &mut names)?;
+                memory = 0;
             }
+            names.push((name, value));
+            memory += weight;
         }
-        if !puts.is_empty() {
-            let edits: Vec<_> = puts
-                .iter()
-                .map(|(name, value)| (name.as_slice(), *value))
-                .collect();
-            builder.set_root_files_batch(&edits)?;
-        }
+        write_files(&mut builder, &mut names)?;
         let directory = builder.finish_directory()?;
-        let snapshot = checkpoint_snapshot(&mut self.store, directory, self.id, sequence)?;
+        let snapshot = checkpoint_snapshot(&mut self.store, directory, self.id, sequence, totals)?;
         let materialize_ns = elapsed_ns(materialize_start);
         let publish_start = Instant::now();
         self.store.publish(snapshot)?;
         let publish_ns = elapsed_ns(publish_start);
         self.directory = directory;
         let pin_start = Instant::now();
-        let pin = self.store.pin()?;
+        let base = Base::new(self.store.pin()?, snapshot, directory);
         Ok((
-            snapshot,
-            pin,
+            base,
             CheckpointTiming {
                 materialize_ns,
                 publish_ns,
@@ -1118,9 +1669,7 @@ impl Checkpoint {
         if state.pending.is_empty() {
             return Ok(());
         }
-        let (snapshot, base, _) = self.publish(&state.pending, state.stats.sequence)?;
-        state.snapshot = snapshot;
-        state.base = Arc::new(base);
+        (state.base, _) = self.publish(&state.pending, state.stats.sequence, state.totals())?;
         state.pending.clear();
         state.stats.pending_entries = 0;
         state.stats.pending_memory_bytes = 0;
@@ -1129,6 +1678,22 @@ impl Checkpoint {
         state.stats.checkpoints += 1;
         Ok(())
     }
+}
+
+/// Changes that a checkpoint writes together. Each directory page that they
+/// touch is written once for all of them, deletions included.
+const CHECKPOINT_BATCH: usize = 512;
+fn write_files(
+    builder: &mut ArchiveBuilder<'_, NativeStore>,
+    names: &mut Vec<(Vec<u8>, Option<&[u8]>)>,
+) -> Result<()> {
+    let edits: Vec<_> = names
+        .iter()
+        .map(|(name, value)| (name.as_slice(), *value))
+        .collect();
+    builder.edit_root_files_batch(&edits)?;
+    names.clear();
+    Ok(())
 }
 
 fn charge(key: &[u8], value: Option<&[u8]>) -> usize {
@@ -1141,8 +1706,47 @@ fn check_key(key: &[u8]) -> Result<()> {
         Ok(())
     }
 }
-fn key_path(key: &[u8]) -> Vec<Vec<u8>> {
-    vec![format!("k{}", hex::encode(key)).into_bytes()]
+fn empty_directory_hash() -> crate::v1::ObjectHash {
+    static HASH: std::sync::OnceLock<crate::v1::ObjectHash> = std::sync::OnceLock::new();
+    *HASH.get_or_init(|| {
+        crate::v1::CanonicalObject {
+            kind: 3,
+            version: 1,
+            bytes: vec![0x80],
+            children: Vec::new(),
+        }
+        .hash()
+    })
+}
+/// The name of the file that holds the value of a key. Names have the same order
+/// as their keys.
+fn file_name(key: &[u8]) -> Vec<u8> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut name = Vec::with_capacity(1 + key.len() * 2);
+    name.push(b'k');
+    for &b in key {
+        name.push(HEX[(b >> 4) as usize]);
+        name.push(HEX[(b & 0x0f) as usize]);
+    }
+    name
+}
+fn file_key(name: &[u8]) -> Result<Vec<u8>> {
+    let digit = |byte: u8| match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        _ => Err(corrupt("memtable key encoding")),
+    };
+    let (pairs, rest) = name
+        .strip_prefix(b"k")
+        .ok_or_else(|| corrupt("memtable key encoding"))?
+        .as_chunks::<2>();
+    if !rest.is_empty() {
+        return Err(corrupt("memtable key encoding"));
+    }
+    pairs
+        .iter()
+        .map(|[high, low]| Ok(digit(*high)? << 4 | digit(*low)?))
+        .collect()
 }
 fn wal_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
@@ -1166,11 +1770,14 @@ fn checkpoint_snapshot(
     directory: ObjectRef,
     id: [u8; 16],
     sequence: u64,
+    totals: Totals,
 ) -> Result<ObjectRef> {
     use cbor::Value;
     let payload = cbor::encode(&Value::Array(vec![
         Value::Bytes(id.to_vec()),
         Value::Uint(sequence),
+        Value::Uint(totals.entries),
+        Value::Uint(totals.logical_bytes),
     ]));
     let root = store.put(
         8,
@@ -1195,11 +1802,75 @@ fn checkpoint_snapshot(
     )
 }
 
+/// What the checkpoint of a store declares.
+struct Admission {
+    directory: ObjectRef,
+    id: [u8; 16],
+    sequence: u64,
+    totals: Totals,
+    legacy: bool,
+}
+
+/// The identity, the sequence and, except in checkpoints of earlier builds, the
+/// totals that the root of a checkpoint records.
+fn checkpoint_payload(payload: &[u8]) -> Result<([u8; 16], u64, Option<Totals>)> {
+    use crate::v1::{cbor::Value, schema::uint};
+    let Value::Array(fields) = cbor::decode(payload)? else {
+        return Err(corrupt("memtable checkpoint payload"));
+    };
+    let (id, sequence, totals) = match fields.as_slice() {
+        [id, sequence] => (id, sequence, None),
+        [id, sequence, entries, logical_bytes] => (
+            id,
+            sequence,
+            Some(Totals {
+                entries: uint(entries)?,
+                logical_bytes: uint(logical_bytes)?,
+            }),
+        ),
+        _ => return Err(corrupt("memtable checkpoint payload")),
+    };
+    let Value::Bytes(id) = id else {
+        return Err(corrupt("memtable identity"));
+    };
+    let id: [u8; 16] = id
+        .as_slice()
+        .try_into()
+        .map_err(|_| corrupt("memtable identity length"))?;
+    if id == [0; 16] {
+        return Err(corrupt("memtable zero identity"));
+    }
+    Ok((id, uint(sequence)?, totals))
+}
+
+/// Authenticate the complete directory and count what it holds. Contents that
+/// are not stored in it are not read.
+fn count_files<S: ObjectStore + ?Sized>(
+    archive: &ArchiveReader<'_, S>,
+    max_value_bytes: usize,
+) -> Result<Totals> {
+    let mut totals = Totals::default();
+    archive.visit_entries(&mut |entry| {
+        if entry.kind != EntryKind::File
+            || entry.path.len() != 1
+            || entry.metadata != cbor::Value::Map(Vec::new())
+        {
+            return Err(corrupt("memtable resource shape"));
+        }
+        let key = file_key(&entry.path[0])?;
+        if key.len() > MAX_KEY || entry.length > max_value_bytes as u64 {
+            return Err(Error::Limit("memtable checkpoint entry"));
+        }
+        totals.replace(None, Some(entry.length))
+    })?;
+    Ok(totals)
+}
+
 fn admit_checkpoint(
     store: &NativeStore,
     snapshot: ObjectRef,
     options: &MemtableOptions,
-) -> Result<(ObjectRef, [u8; 16], u64, u64, u64, bool)> {
+) -> Result<Admission> {
     use cbor::Value;
     let object = store.get_verified_shared(snapshot)?;
     let body = cbor::decode(&object.bytes)?;
@@ -1239,61 +1910,29 @@ fn admit_checkpoint(
     let Value::Bytes(payload) = &fields[3] else {
         return Err(corrupt("memtable checkpoint payload"));
     };
-    let body = cbor::decode(payload)?;
-    let fields = super::super::schema::array(&body, 2)?;
-    let Value::Bytes(id) = &fields[0] else {
-        return Err(corrupt("memtable identity"));
-    };
-    let id: [u8; 16] = id
-        .as_slice()
-        .try_into()
-        .map_err(|_| corrupt("memtable identity length"))?;
-    if id == [0; 16] {
-        return Err(corrupt("memtable zero identity"));
-    }
-    let sequence = super::super::schema::uint(&fields[1])?;
+    let (id, sequence, recorded) = checkpoint_payload(payload)?;
     let archive = ArchiveReader::open(store, snapshot, options.limits.clone())?;
-    if root.children[0].hash != archive.directory_root().hash {
+    let directory = archive.directory_root();
+    if root.children[0].hash != directory.hash {
         return Err(corrupt("memtable profile directory binding"));
     }
     store.validate_reference(root.children[0])?;
-    // The owning profile certifies flat, canonical key names and routed absence.
-    // Walking authenticates directory structure without hydrating file contents.
-    let mut entries = 0u64;
-    let mut bytes = 0u64;
-    archive.visit_entries(&mut |entry| {
-        if entry.kind != EntryKind::File
-            || entry.path.len() != 1
-            || entry.metadata != Value::Map(Vec::new())
-        {
-            return Err(corrupt("memtable resource shape"));
+    // Totals make opening independent of the number of keys. Each later lookup
+    // authenticates its route and checks the bounds of every page on it.
+    let totals = match recorded {
+        Some(totals) => {
+            totals.check(&options.limits)?;
+            totals
         }
-        let name = &entry.path[0];
-        if name.first() != Some(&b'k')
-            || name.len() % 2 != 1
-            || name[1..]
-                .iter()
-                .any(|b| !b.is_ascii_digit() && !(b'a'..=b'f').contains(b))
-        {
-            return Err(corrupt("memtable key encoding"));
-        }
-        if name.len() > MAX_KEY * 2 + 1 || entry.length > options.max_value_bytes as u64 {
-            return Err(Error::Limit("memtable checkpoint entry"));
-        }
-        entries += 1;
-        bytes = bytes
-            .checked_add(entry.length)
-            .ok_or(Error::Limit("memtable logical bytes"))?;
-        Ok(())
-    })?;
-    Ok((
-        archive.directory_root(),
+        None => count_files(&archive, options.max_value_bytes)?,
+    };
+    Ok(Admission {
+        directory,
         id,
         sequence,
-        entries,
-        bytes,
+        totals,
         legacy,
-    ))
+    })
 }
 
 struct Record {
@@ -1303,7 +1942,7 @@ struct Record {
     charge: usize,
 }
 struct Log {
-    file: File,
+    file: FileLock,
     path: PathBuf,
     length: u64,
     end: u64,
@@ -1325,8 +1964,7 @@ fn validate_logs(
         if path != primary && legacy {
             return Err(corrupt("secondary WAL on legacy store"));
         }
-        let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
-        lock_data(&file)?;
+        let mut file = FileLock::data(OpenOptions::new().read(true).write(true).open(&path)?)?;
         verify_file_path(&file, &path)?;
         let mut header = [0; HEADER as usize];
         file.read_exact(&mut header)?;
@@ -1494,6 +2132,66 @@ fn read_record(
         payload,
         charge: charge_bytes,
     }))
+}
+
+fn validate_memtable_profile<S: ObjectStore + ?Sized>(
+    store: &S,
+    snapshot: &crate::v1::profiles::SnapshotProfiles,
+    root: &crate::v1::profiles::ProfileRoot,
+    limits: &Limits,
+) -> Result<()> {
+    if root.children().len() != 1 || root.children()[0].hash != snapshot.directory().hash {
+        return Err(corrupt("memtable profile directory binding"));
+    }
+    let (_, _, recorded) = checkpoint_payload(root.payload())?;
+    let archive = ArchiveReader::open(store, snapshot.snapshot(), limits.clone())?;
+    let counted = count_files(&archive, MAX_VALUE)?;
+    if recorded.is_some_and(|recorded| recorded != counted) {
+        return Err(corrupt("memtable recorded totals"));
+    }
+    Ok(())
+}
+
+/// Semantic validator for `sac.memtable.v2` checkpoints.
+pub struct MemtableValidator;
+
+impl<S: ObjectStore + ?Sized> crate::v1::profiles::ProfileValidator<S> for MemtableValidator {
+    fn id(&self) -> &str {
+        PROFILE
+    }
+    fn version(&self) -> u32 {
+        1
+    }
+    fn validate(
+        &self,
+        store: &S,
+        snapshot: &crate::v1::profiles::SnapshotProfiles,
+        root: &crate::v1::profiles::ProfileRoot,
+        limits: &Limits,
+    ) -> Result<()> {
+        validate_memtable_profile(store, snapshot, root, limits)
+    }
+}
+
+/// Semantic validator for legacy `sac.memtable.v1` checkpoints.
+pub struct MemtableV1Validator;
+
+impl<S: ObjectStore + ?Sized> crate::v1::profiles::ProfileValidator<S> for MemtableV1Validator {
+    fn id(&self) -> &str {
+        LEGACY_PROFILE
+    }
+    fn version(&self) -> u32 {
+        1
+    }
+    fn validate(
+        &self,
+        store: &S,
+        snapshot: &crate::v1::profiles::SnapshotProfiles,
+        root: &crate::v1::profiles::ProfileRoot,
+        limits: &Limits,
+    ) -> Result<()> {
+        validate_memtable_profile(store, snapshot, root, limits)
+    }
 }
 
 #[cfg(test)]

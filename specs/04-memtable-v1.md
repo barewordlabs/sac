@@ -15,10 +15,12 @@ sidecar; `open(path, options)` recovers the archive and installed WAL segments. 
 a fresh nonzero 16-byte incarnation on creation. It also becomes the profile's
 stable logical store ID; native compaction may change the physical incarnation
 without changing this ID. Both paths retain exclusive native writer locks.
+These locks end when the store closes or is dropped, even while a process that
+the application is starting still holds copies of the store's descriptors.
 Other native writers MUST NOT edit this dedicated container outside this API.
 
-`get`, `put`, `delete`, `write_batch`, `request_flush`, `flush`, `statistics`
-and `close` are thread-safe. A short state lock protects overlay lookup and
+`get`, `put`, `delete`, `write_batch`, `snapshot`, `request_flush`, `flush`,
+`compact`, `statistics` and `close` are thread-safe. A short state lock protects overlay lookup and
 handoff; a separate gate serializes WAL appends. The worker exclusively owns
 SAC checkpoint construction/publication. Neither SAC I/O nor WAL durability
 barriers hold the state lock; base reads use a pinned immutable native reader.
@@ -78,6 +80,40 @@ Statistics report combined pending entries/bytes (including both versions of a
 key present in both tables), active/immutable byte charges, immutable entry
 count, checkpoint activity and admission-wait count.
 
+`snapshot` returns the content after one accepted sequence. It shares the values
+of both tables by reference, pins the checkpoint below them, and releases the
+state lock before it combines the tables. Later writes, checkpoints and
+compactions do not change it, and it holds none of them up. The changes that it
+retains are outside of the pending-memory limit until it is dropped. Its scans
+visit keys in ascending byte order, over all keys, a range or a prefix. A scan
+reads the directory pages of its range one after the other, and ends after the
+first error. `snapshot().verify()` checks the complete checkpoint.
+
+A writer that a group commit has taken from the queue always gets a result. If
+the store fails while the group is flushed, for example because a checkpoint
+fails, that is the error for a handle that needs reopening: the outcome of the
+write is indeterminate.
+
+## Compaction
+
+Checkpoints append to the SAC file. `compact` copies the current closure to a new
+file and puts it in the place of the old one, with the native replacement
+protocol. The logical store ID, the sequence and the WAL segments do not change.
+
+1. Publish everything that was accepted before the call.
+2. Copy while reads, writes and checkpoints continue.
+3. Exclude checkpoints from the start of their publication until readers use
+   them, and take the WAL gate. Copy what newer checkpoints added, publish the
+   candidate and rename it. Then select its pin and its physical references for
+   reads and for the next checkpoint, before the gate opens again.
+
+If step 3 exceeds the limits for catching up, the copy is repeated while
+checkpoints wait. Writes then wait only for the memory and WAL budgets. A failure
+before the rename leaves the store as it was. After a failure during it the
+handle fails until it is reopened. Snapshots and older pins keep the old file.
+`statistics` reports the length of the file, so that an application can decide
+when to compact.
+
 ## Portable checkpoint
 
 The snapshot's sole profile declaration is `["sac.memtable.v2", 1, root_index]`.
@@ -91,8 +127,11 @@ The root has one common strong child: the resource directory. Its canonical
 identity MUST match the snapshot's ordinary resource directory. This makes the
 profile's data dependency explicit and retains it in closure copies.
 `payload_bytes` is deterministic CBOR encoding
-of `[store_id_bytes, checkpoint_sequence_uint]`. Store ID is exactly 16 bytes,
-not all zero. Sequence zero denotes the initial empty checkpoint. Each accepted
+of `[store_id_bytes, checkpoint_sequence_uint, entries_uint, value_bytes_uint]`.
+The last two are the number of files in the directory and the sum of their
+lengths. Checkpoints of earlier builds, and every v1 checkpoint, end after the
+sequence; readers accept both forms, and earlier builds refuse the longer one.
+Store ID is exactly 16 bytes, not all zero. Sequence zero denotes the initial empty checkpoint. Each accepted
 nonempty mutation batch advances the WAL sequence by one, without wraparound.
 
 The snapshot's ordinary resource directory is flat. Each key is stored as one
@@ -100,8 +139,23 @@ regular file named ASCII `k` followed by the key's lowercase hexadecimal encodin
 The empty key has name `k`. File metadata is the empty map. File bytes are the
 value; absent keys have no file. Directories, symlinks, noncanonical names,
 unknown profile versions and extra profiles/features are rejected by this API.
-The directory structure is authenticated and validated on open before routed
-misses may be returned as absence. File contents are authenticated when read.
+
+Opening a checkpoint with totals does not read its directory, so it takes the
+same time for any number of keys. Each lookup authenticates every page on its
+route, and checks its height and the exact interval that its parent declares.
+In a directory that obeys the core rules an absent route therefore means an
+absent key. A damaged page fails the operations that need it and no others. A
+checkpoint without totals is counted once, which validates its complete
+directory; the next checkpoint records them. Semantic validation of the profile
+counts the directory and MUST reject totals that differ. Totals that are too
+small make a later change fail; they never make a value readable that is not in
+the directory. File contents are authenticated when read.
+
+A checkpoint applies its changes in key order, at most 512 at a time. Each batch
+writes every directory page that it touches once, for changed and for deleted
+keys alike. Pages without entries leave the directory, a branch with one child is
+replaced by the child, and a page that deletions leave with few entries is joined
+with a neighbor.
 
 Checkpoint publication selects the new directory and its sequence in the same
 authenticated SAC snapshot, using the native ordered durability barriers. This

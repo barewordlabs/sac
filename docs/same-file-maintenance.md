@@ -1,8 +1,9 @@
 # Same-file native maintenance
 
 SAC1 retains the four-byte `SAC1` magic and the same canonical object IDs.
-These are native storage operations; their recovery journals are not a new wire
-format or required archive sidecar.
+These are native storage operations. They need no other file: programs find each
+other through locks on the archive, and a journal is inside the archive while it
+is needed.
 
 | Operation | Readers | File length | Allocated filesystem blocks |
 | --- | --- | --- | --- |
@@ -19,18 +20,15 @@ a conservative peak journal bound and elapsed time.
 ## Reader and filesystem contract
 
 Same-file maintenance requires an owner-private regular live file (no group or
-other permission bits), the native exclusive writer fence and a local filesystem
-with working file locks, atomic rename, fsync and directory fsync. All native
-readers must use this implementation and the same persistent `HOME` registry.
-`NativeReader::open`, `open_file`, `NativeStore::pin` and read-only native stores
-register their root for their lifetime. Registration is keyed by device/inode,
-so hard links and independent processes participate. Dead process registrations
-are removed after their operating-system lock is released.
+other permission bits), the native exclusive writer lock and a local filesystem
+with locks on file ranges and fsync. `NativeReader::open`, `open_file`,
+`NativeStore::pin` and read-only native stores register their root for their
+lifetime. Hard links and independent processes participate, whatever their
+environment is. The system ends the registration of a process that stopped.
 
 An old pin retains its authenticated root closure, rather than arbitrary
-unreachable objects in its historical byte range. Raw `File`, `ReadAt`, HTTP,
-foreign runtimes and old SAC implementations do not register. Close those
-readers before same-file maintenance, or use copy and replace. Copy and replace
+unreachable objects in its historical byte range. Raw `File`, `ReadAt`, HTTP
+and foreign runtimes do not register. Close those readers before same-file maintenance, or use copy and replace. Copy and replace
 remains the choice for uncoordinated readers and cross-host access. Native root
 admission and whole-file validation can return `Busy` while maintenance holds
 the admission gate; retry them. Existing readers can keep reading reachable
@@ -44,29 +42,80 @@ Dropping the job abandons only its reusable index. The synchronous
 `reclaim_online` convenience occupies its caller until the operation completes.
 There is no hard latency guarantee for filesystem I/O, admission or publication.
 
-The private persistent registry and active redo journals live under
-`$HOME/.sac-native/<device>-<inode>`. Do not remove or relocate that directory
-while a transaction is pending. A successful offline operation or reused-frame
-write removes its journal. Empty reader-domain directories can remain. Writable
-open resumes a pending transaction before admitting a root; read-only native
-open returns `RecoveryRequired`. Preserve the registry with a damaged source
-when diagnosing recovery. Copying a partially compacted source without its
-journal does not produce a recoverable archive. Fully completed SAC files remain
-self-contained and independently readable.
+## Locks
 
-A journal is found by device and inode, so a file that is restored or replaced
-in place under the same inode inherits a pending journal. Writable open
-therefore binds a journal to the file before it changes one byte. Each frame
-that the remaining steps read must be where the journal says it is: moved frames
-at their destination, the pending batch in its redo record, and all other frames
-at their source. Before finalization, the file must also still end at the head
-that the plan was made for. If the file does not agree, and the head that it
-selects admits with its complete closure intact, the journal is stale: it is
-removed and the file is opened unchanged. That is the result of restoring a
-backup over an interrupted compaction. If the file does not agree and is not
-complete without the journal, open fails with an integrity error, the file and
-the journal are unchanged, and `sac salvage` remains available. A reused-frame
-record is bound to the preamble and both publication slots in the same way.
+Everyone who uses a live file locks ranges of the file itself, at offsets from
+2^62 on, where no data can be. The locks are advisory, belong to an open file
+description (`F_OFD_SETLK`) and leave nothing behind:
+
+| Offset from 2^62 | Lock |
+| --- | --- |
+| 0 | The writer has it exclusively |
+| 1 | Admission and validation share it. Maintenance has it exclusively |
+| 8 + E + K | Each reader shares it. `E` is the end of its publication, a multiple of 8. `K` is 1, or 0 for a reader without a publication, which needs the prefix up to `E` |
+
+Maintenance asks the system which offsets of the last kind are locked. For each,
+the trailer before `E` names the root that it must keep. It stops with `Busy` or
+an integrity error if it finds a lock that it does not understand.
+
+A lock belongs to a description, and all copies of a descriptor share one. So
+`open_file` opens the given file once more. If the system does not permit that,
+for example on Linux without `/proc`, it reports `Unsupported`, and
+`NativeReader::open` works. A filesystem without such locks permits reading and
+no writing or maintenance.
+
+A name without a file cannot be locked like that. The writer that creates an
+archive therefore has a lock file beside it, `.sac1-publication-*.lock`, until it
+closes. A file that a killed writer leaves is used and removed by the next one
+that creates this name. An existing archive needs no lock file, except on Windows.
+
+### Earlier builds
+
+Builds before this protocol registered readers in `~/.sac-native`. This version
+creates nothing there. It works together with them as follows:
+
+- A writer of an earlier build and any user of this version exclude each other
+  with `Busy`, also if the latter only reads. On Linux, this version shares a
+  `flock` of the file for that, except on network filesystems.
+- Maintenance stops with `Busy` while a reader of an earlier build has the file
+  open. A reader of an earlier build that comes later rejects a file that is
+  being compacted in place.
+- If an earlier build was interrupted during maintenance, this version does not
+  open the file and says so. Open the file for writing with that build once.
+- This version removes directories in `~/.sac-native` that nobody has used for
+  ten minutes, a few each time that it opens a live file, and in the end
+  `~/.sac-native` itself. A directory with a journal stays.
+
+## Journal
+
+The first page of a live file is zero from offset 128, and every SAC reader
+rejects a file where it is not. While data changes in place, a note there says
+where the journal is, after the end of the data. So every reader, also one that
+does not know the journal, rejects a file that is half changed.
+
+| Part | Content |
+| --- | --- |
+| Note, at offset 128 | `SAC1WORK`, the kind of work (1 slide, 2 reuse, 3 truncate), an ID, the offset of the journal, the length of the file without it, and a hash |
+| Slide | Both preambles, the new root, the extent of the change and the hash of the rows |
+| Rows | For each frame that stays, its reference and its new offset |
+| Two redo records | By turns, the next bytes to write, with a hash |
+
+The journal is durable before the note is, and the note is before the first
+change. Each redo record is durable before its bytes are written, and they are
+before the next record replaces the one before it. At the end, both publication
+slots are durable before the note changes to 3. Then the file is cut to its
+length, and the note is removed.
+
+Whoever opens the file next completes an interrupted change, also to read it, if
+the file is writable and still private to its owner. Otherwise, the result is
+`RecoveryRequired`. The journal is a part of the file, so this also works after
+the file was moved or copied, and through a hard link. A backup that is written
+over the file replaces the journal too. An incomplete note means that the change
+had not started or was done. It is removed after a check of all data. A damaged
+journal is an integrity error that changes nothing, and `sac salvage` remains
+available.
+
+## Filesystem support
 
 The syscall adapter supports macOS `F_PUNCHHOLE` and Linux
 `FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE`; filesystem support is required.
@@ -80,15 +129,13 @@ same-file maintenance APIs and their reader lease protocol require Unix.
 
 ## Recovery and reuse
 
-Offline compaction validates physical frame ownership and the selected closure,
-then durably commits a checksummed source-to-destination plan and new file
-incarnation. Frames slide in source order, patching physical child locators and
-preserving canonical hashes. Before every destructive batch, its complete output
-is synchronized to a checked redo record. Data synchronization precedes the
-progress checkpoint. Recovery replays that batch and resumes unread source
-frames. Both publication slots and trailers are rebuilt and synchronized before
-truncation. Removing the manifest after the final sync commits reader admission.
-A failed transaction must be resumed; do not continue using the failed writer.
+Offline compaction validates physical frame ownership and the selected closure.
+Frames slide in source order, patching physical child locators and preserving
+canonical hashes. Recovery repeats the last batch and continues with the frames
+after it, which are still at their source. Each frame is authenticated when it is
+read. Both publication slots and trailers are rebuilt and synchronized before
+truncation. A failed transaction must be resumed; do not continue using the
+failed writer.
 
 Online reclamation first inventories top-level frames and marks the closure of
 the current root, both durable slots and registered pins. Only unmarked payloads
@@ -96,7 +143,8 @@ are punched. The writer maintains a bounded set of exact-size free-frame buckets
 with offsets spilled to temporary storage. Subsequent kind-7 byte-object writes
 can reuse those spans. Metadata and control frames append, preserving the
 child-before-parent rule. Each reuse has its own durable full-frame redo record,
-so a torn write cannot break the physical framing scanned by old readers. A
+so a torn write cannot break the physical framing scanned by old readers. While a
+reader is being admitted or validates the file, the writer appends instead. A
 publication discards the free index; sweep again to rebuild it. A maintenance
 operation rejects unpublished writes, including unpublished reused frames.
 
@@ -111,7 +159,7 @@ storage bounds. Memory requires at least 64 MiB, with fixed-size resident table
 prefixes and a bounded redo/decoder workspace; existing caller-held views and
 separate reader caches remain the caller's responsibility. Source accounting
 reserves a conservative three passes. Temporary accounting includes plan,
-spill tables and simultaneous old/new redo files. Once a durable manifest exists,
+spill tables and both redo records. Once a durable note exists,
 recovery takes precedence over elapsed preparation limits. The reported journal
 peak is an upper bound, not sampled physical disk use or total scratch I/O.
 

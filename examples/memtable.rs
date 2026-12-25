@@ -41,6 +41,12 @@ fn main() -> sac::Result<()> {
         Mutation::Delete { key: b"obsolete" },
     ])?;
     assert_eq!(store.get(b"answer")?.as_deref(), Some(&b"42"[..]));
+    // Visit keys in order, as they are now. Later writes do not change this.
+    let snapshot = store.snapshot()?;
+    for row in snapshot.range(&b"a"[..]..&b"b"[..]) {
+        let (key, value) = row?;
+        assert_eq!((&key[..], &value[..]), (&b"answer"[..], &b"42"[..]));
+    }
     // Schedule publication without stopping foreground operations. Explicit
     // flush/close can wait for the accepted watermark when needed.
     let checkpoint_target = store.request_flush()?;

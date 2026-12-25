@@ -359,6 +359,8 @@ pub struct ClosureCopy {
 }
 impl ClosureCopy {
     const DEFAULT_INDEX_MEMORY_BYTES: usize = 16 * 1024 * 1024;
+    /// A copier that keeps small graphs in memory and moves large ones to
+    /// temporary files.
     pub fn new() -> Result<Self> {
         Self::new_with_stack_limit(RESIDENT_STACK_FRAMES, false)
     }
@@ -381,6 +383,8 @@ impl ClosureCopy {
             temporary::Budget::new(temporary::MAX_DISK),
         )
     }
+    /// A copier that keeps its bookkeeping in temporary files of at most
+    /// `max_bytes`.
     pub fn new_with_disk_budget(max_bytes: u64) -> Result<Self> {
         Self::with_budget(0, true, temporary::Budget::new(max_bytes))
     }
@@ -445,6 +449,7 @@ impl ClosureCopy {
         // canonical property without keeping decoded payloads resident.
         Ok(self.validated.get(&hash.0)?.as_deref() == Some(&[0]))
     }
+    /// Temporary disk space in use.
     pub fn disk_bytes(&self) -> Result<u64> {
         Ok(self.copied.disk_bytes()?
             + self.pending.disk_bytes()?
@@ -457,6 +462,7 @@ impl ClosureCopy {
     pub(super) fn attach_aggregate_budget(&self, budget: temporary::Budget) -> Result<()> {
         self.budget.attach_aggregate(budget)
     }
+    /// Temporary disk space and its reads and writes.
     pub fn temporary_statistics(&self) -> super::TemporaryIoStatistics {
         self.budget.statistics()
     }
@@ -529,6 +535,8 @@ impl ClosureCopy {
         self.retained_roots = roots.to_vec();
         Ok(removed)
     }
+    /// Copy an object and everything that it reaches. Objects that an earlier
+    /// call copied are reused.
     pub fn copy_root<S: ObjectStore + ?Sized, D: ObjectStore + ?Sized>(
         &mut self,
         source: &S,
@@ -550,6 +558,7 @@ impl ClosureCopy {
     ) -> Result<ObjectRef> {
         self.copy_root_reusing_cancellable(source, destination, root, resolve, &|| false)
     }
+    /// Like [`Self::copy_root`], and stops when `cancelled` returns true.
     pub fn copy_root_cancellable<S: ObjectStore + ?Sized, D: ObjectStore + ?Sized>(
         &mut self,
         source: &S,

@@ -1,7 +1,19 @@
 #![cfg(feature = "native")]
 use sac::v1::resources::{ArchiveBuilder, ArchiveReader, Limits, path_from_str};
-use sac::v1::{Header, NativeStore, ObjectStore};
+use sac::v1::{CompactionBudget, Header, NativeStore, ObjectStore};
+use std::time::Duration;
 
+/// When a wait counts as hung. One flush can take seconds on a busy disk.
+const HANG: Duration = Duration::from_secs(120);
+
+/// For tests of what a cutover does, which must not depend on the disk's speed.
+fn any_pause() -> CompactionBudget {
+    let budget = CompactionBudget::default();
+    CompactionBudget {
+        max_pause: budget.max_elapsed,
+        ..budget
+    }
+}
 fn publish(store: &mut NativeStore, text: &[u8]) {
     let mut builder = match store.reader().snapshot() {
         Some(snapshot) => {
@@ -35,7 +47,7 @@ fn names(directory: &std::path::Path) -> Vec<String> {
         .collect()
 }
 fn wait_cleanup(store: &NativeStore) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + HANG;
     loop {
         let statistics = store.compaction_cleanup_statistics();
         assert!(statistics.error.is_none(), "{statistics:?}");
@@ -43,7 +55,7 @@ fn wait_cleanup(store: &NativeStore) {
             return;
         }
         assert!(std::time::Instant::now() < deadline, "{statistics:?}");
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 #[test]
@@ -56,6 +68,7 @@ fn prepare_durably_installs_candidate_without_advancing_source() {
     let original = store.root().unwrap();
     let before = store.publication_statistics();
     let mut job = store.begin_compaction().unwrap();
+    job.set_budget(any_pause()).unwrap();
     job.copy().unwrap();
     let prepared = store.publication_statistics();
     assert_eq!(store.root().unwrap(), original);
@@ -135,7 +148,6 @@ fn abandoned_and_cancelled_prepared_candidates_remove_owned_links_only() {
 
 #[test]
 fn aggregate_disk_quota_includes_copier_tables_and_keeps_source_writable() {
-    use sac::v1::native::CompactionBudget;
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("live.sac");
     let mut store = NativeStore::create(&path, Header::new([5; 16], [6; 16])).unwrap();
@@ -166,6 +178,7 @@ fn aggregate_disk_quota_includes_copier_tables_and_keeps_source_writable() {
     assert_eq!(store.root().unwrap(), selected);
     publish(&mut store, b"usable after quota rejection");
     let mut job = store.begin_compaction().unwrap();
+    job.set_budget(any_pause()).unwrap();
     job.copy().unwrap();
     assert!(job.statistics().peak_aggregate_temporary_bytes > limit);
     store.finish_compaction(job).unwrap();
@@ -182,7 +195,6 @@ fn aggregate_disk_quota_includes_copier_tables_and_keeps_source_writable() {
 
 #[test]
 fn aggregate_layout_quota_counts_old_and_replacement_spools() {
-    use sac::v1::native::CompactionBudget;
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("live.sac");
     let mut store = NativeStore::create(&path, Header::new([7; 16], [8; 16])).unwrap();
@@ -210,7 +222,6 @@ fn aggregate_layout_quota_counts_old_and_replacement_spools() {
 
 #[test]
 fn ordinary_refresh_prepares_large_delta_outside_the_final_fence() {
-    use sac::v1::native::CompactionBudget;
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("refresh.sac");
     let mut store = NativeStore::create(&path, Header::new([11; 16], [12; 16])).unwrap();
@@ -220,8 +231,7 @@ fn ordinary_refresh_prepares_large_delta_outside_the_final_fence() {
     let mut job = store.begin_compaction().unwrap();
     job.set_budget(CompactionBudget {
         max_catch_up_bytes: 1024,
-        max_pause: std::time::Duration::from_secs(2), // functional byte-fence test
-        ..CompactionBudget::default()
+        ..any_pause()
     })
     .unwrap();
     job.copy().unwrap();
@@ -298,7 +308,7 @@ fn ordinary_refresh_prepares_large_delta_outside_the_final_fence() {
 
 #[test]
 fn catch_up_retains_obsolete_frames_only_within_the_reclamation_budget() {
-    use sac::v1::{CompactionBudget, Error};
+    use sac::v1::Error;
 
     for refresh in [false, true] {
         for (updates, limit, expect_replacement) in [
@@ -323,9 +333,8 @@ fn catch_up_retains_obsolete_frames_only_within_the_reclamation_budget() {
             let old = store.pin().unwrap();
             let mut job = store.begin_compaction().unwrap();
             job.set_budget(CompactionBudget {
-                max_pause: std::time::Duration::from_secs(2),
                 max_garbage_bytes: limit,
-                ..Default::default()
+                ..any_pause()
             })
             .unwrap();
             job.copy().unwrap();

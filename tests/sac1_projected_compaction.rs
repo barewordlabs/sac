@@ -5,7 +5,7 @@ use sac::v1::{
     Result,
     cbor::{self, Value as V},
 };
-use std::{cell::Cell, time::Duration};
+use std::cell::Cell;
 
 fn bytes(size: usize, seed: &[u8]) -> Vec<u8> {
     let mut data = vec![0; size];
@@ -84,12 +84,16 @@ fn project(
     target.set_control_roots(&[])?;
     commit(target, snapshot)
 }
+/// For tests of what a cutover does, which must not depend on the disk's speed.
+fn any_pause() -> CompactionBudget {
+    let budget = CompactionBudget::default();
+    CompactionBudget {
+        max_pause: budget.max_elapsed,
+        ..budget
+    }
+}
 fn generous(job: &mut sac::v1::Compaction) {
-    job.set_budget(CompactionBudget {
-        max_pause: Duration::from_secs(2),
-        ..Default::default()
-    })
-    .unwrap();
+    job.set_budget(any_pause()).unwrap();
 }
 fn value(store: &impl ObjectStore, snapshot: ObjectRef, path: &str, length: usize) -> Vec<u8> {
     ArchiveReader::open(store, snapshot, Limits::default())
@@ -386,8 +390,7 @@ fn projected_refresh_prepares_large_delta_before_small_final_fence() {
     let mut job = store.begin_compaction().unwrap();
     job.set_budget(CompactionBudget {
         max_catch_up_bytes: 1024,
-        max_pause: Duration::from_secs(2),
-        ..Default::default()
+        ..any_pause()
     })
     .unwrap();
     job.copy_projected_cancellable(&mut projector, || false)

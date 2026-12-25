@@ -1,6 +1,10 @@
 use super::*;
 use crate::v1::native::PublicationFault;
 
+/// When a wait counts as hung. One flush can take seconds on a busy disk, and
+/// a wait can cover several.
+const HANG: Duration = Duration::from_secs(120);
+
 fn options() -> MemtableOptions {
     MemtableOptions {
         flush_interval: Duration::from_secs(3600),
@@ -370,7 +374,7 @@ fn checkpoint_batches_inline_puts_without_intermediate_directory_versions() {
         store.get(&keys[0]).unwrap().as_deref(),
         Some(&b"latest"[..])
     );
-    store.state().unwrap().base.validate().unwrap();
+    store.state().unwrap().base.reader.validate().unwrap();
 }
 
 /// A one-shot deterministic worker pause, automatically released on unwind.
@@ -398,7 +402,7 @@ impl Pause {
         }
     }
     fn wait(&self) {
-        self.entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        self.entered.recv_timeout(HANG).unwrap();
     }
     fn release(&mut self) {
         if let Some(release) = self.release.take() {
@@ -490,7 +494,7 @@ fn immutable_flush_keeps_base_overlay_reads_and_wal_writes_running() {
         assert!(stats.checkpoint_sequence < target && seq > target);
         sent.send(seq).unwrap();
     });
-    let outcome = received.recv_timeout(Duration::from_secs(10));
+    let outcome = received.recv_timeout(HANG);
     pause.release();
     let sequence = outcome.expect("reads and writes stalled behind immutable flush");
     operations.join().unwrap();
@@ -532,7 +536,7 @@ fn combined_memory_and_wal_budgets_backpressure_without_blocking_reads() {
             let result = caller.write_batch(&batch);
             sent.send(result).unwrap();
         });
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + HANG;
         while store.statistics().unwrap().backpressure_waits == 0 {
             if Instant::now() >= deadline {
                 pause.release();
@@ -548,10 +552,7 @@ fn combined_memory_and_wal_budgets_backpressure_without_blocking_reads() {
                 && stats.wal_bytes <= opts.max_wal_bytes
         );
         pause.release();
-        received
-            .recv_timeout(Duration::from_secs(10))
-            .unwrap()
-            .unwrap();
+        received.recv_timeout(HANG).unwrap().unwrap();
         operation.join().unwrap();
         store.flush().unwrap();
         let stats = store.statistics().unwrap();
@@ -639,7 +640,7 @@ fn immutable_crash_child() {
         ])
         .unwrap();
     store.request_flush().unwrap();
-    thread::sleep(Duration::from_secs(15));
+    thread::sleep(HANG);
     std::process::exit(74);
 }
 
@@ -715,14 +716,14 @@ fn failed_publication_wakes_budget_waiters_and_preserves_active_acknowledgements
         ]))
         .unwrap();
     });
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + HANG;
     while store.statistics().unwrap().backpressure_waits == 0 {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(1));
     }
     pause.release();
     assert!(matches!(
-        received.recv_timeout(Duration::from_secs(10)).unwrap(),
+        received.recv_timeout(HANG).unwrap(),
         Err(Error::Poisoned)
     ));
     writer.join().unwrap();
@@ -733,6 +734,43 @@ fn failed_publication_wakes_budget_waiters_and_preserves_active_acknowledgements
     assert_eq!(store.get(b"active").unwrap(), Some(vec![2; 128]));
     assert_eq!(store.get(b"a").unwrap(), None);
     assert_eq!(store.statistics().unwrap().recovered_batches, 2);
+}
+
+#[test]
+fn a_timed_checkpoint_reports_that_its_file_was_moved() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = MemtableStore::create(
+        dir.path().join("db.sac"),
+        [1; 16],
+        MemtableOptions {
+            flush_interval: Duration::from_millis(20),
+            ..options()
+        },
+    )
+    .unwrap();
+    store.put(b"key", b"value").unwrap();
+    store.flush().unwrap();
+    // Hold the worker while the next checkpoint is pending. Without this, the
+    // timer can complete the checkpoint before the file is moved.
+    let mut pause = Pause::at(&store, Stage::Prepared);
+    store.put(b"next", b"value").unwrap();
+    pause.wait();
+    std::fs::rename(dir.path().join("db.sac"), dir.path().join("moved.sac")).unwrap();
+    pause.release();
+    let (state, _) = store
+        .shared
+        .wake
+        .wait_timeout_while(store.state().unwrap(), HANG, |state| {
+            state.stats.failure.is_none()
+        })
+        .unwrap();
+    assert!(state.stats.failure.is_some(), "the worker did not report");
+    assert_eq!(state.stats.checkpoint_sequence, 1);
+    drop(state);
+    assert!(matches!(
+        store.put(b"later", b"value"),
+        Err(Error::Poisoned)
+    ));
 }
 
 #[test]
@@ -805,8 +843,9 @@ fn secondary_incomplete_batch_is_atomic_and_a_torn_predecessor_is_rejected() {
     ));
 }
 
-#[test]
-fn legacy_profile_and_wal_are_recovered_and_upgraded_before_new_acceptance() {
+/// A closed v1 store: its profile, and one acknowledged batch in the only WAL
+/// segment that a v1 writer had.
+fn legacy() -> tempfile::TempDir {
     let (dir, store) = create();
     {
         let mut checkpoint = store.shared.checkpoint.lock().unwrap();
@@ -842,8 +881,27 @@ fn legacy_profile_and_wal_are_recovered_and_upgraded_before_new_acceptance() {
         .unwrap();
         checkpoint.store.publish(snapshot).unwrap();
     }
-    store.put(b"legacy", b"acknowledged").unwrap();
+    // Append the record as the v1 writer did. `put` would also wake the v2
+    // worker of this store, which installs a successor segment.
+    let batch = Table::from([(
+        Arc::from(&b"legacy"[..]),
+        Some(Arc::from(&b"acknowledged"[..])),
+    )]);
+    store
+        .shared
+        .wal
+        .lock()
+        .unwrap()
+        .append_group(&[(1, &batch)], &store.shared)
+        .unwrap();
     drop(store);
+    assert!(!dir.path().join("db.sac.wal.next").exists());
+    dir
+}
+
+#[test]
+fn legacy_profile_and_wal_are_recovered_and_upgraded_before_new_acceptance() {
+    let dir = legacy();
     let store = MemtableStore::open(dir.path().join("db.sac"), options()).unwrap();
     assert_eq!(
         store.get(b"legacy").unwrap().as_deref(),
@@ -854,11 +912,80 @@ fn legacy_profile_and_wal_are_recovered_and_upgraded_before_new_acceptance() {
     assert!(
         !admit_checkpoint(&checkpoint.store, snapshot, &options())
             .unwrap()
-            .5
+            .legacy
     );
     drop(checkpoint);
     store.put(b"new", b"acknowledged").unwrap();
     store.close().unwrap();
+}
+
+#[test]
+fn a_successor_segment_exists_only_after_the_upgrade_is_durable() {
+    let dir = legacy();
+    let store = MemtableStore::open(dir.path().join("db.sac"), options()).unwrap();
+    let mut pause = Pause::at(&store, Stage::Prepared);
+    store.put(b"new", b"acknowledged").unwrap();
+    pause.wait();
+    // The files as a crash would leave them at the first moment that an
+    // upgraded store has a successor.
+    let crashed = tempfile::tempdir().unwrap();
+    for name in ["db.sac", "db.sac.wal", "db.sac.wal.next"] {
+        std::fs::copy(dir.path().join(name), crashed.path().join(name)).unwrap();
+    }
+    pause.release();
+    store.close().unwrap();
+    let store = MemtableStore::open(crashed.path().join("db.sac"), options()).unwrap();
+    for key in [b"legacy".as_slice(), b"new"] {
+        assert_eq!(
+            store.get(key).unwrap().as_deref(),
+            Some(&b"acknowledged"[..])
+        );
+    }
+}
+
+#[test]
+fn a_successor_segment_beside_a_legacy_profile_fails_closed() {
+    let dir = legacy();
+    let read = |name: &str| std::fs::read(dir.path().join(name)).unwrap();
+    std::fs::write(dir.path().join("db.sac.wal.next"), wal_header([9; 16], 0)).unwrap();
+    let names = ["db.sac", "db.sac.wal", "db.sac.wal.next"];
+    let before = names.map(read);
+    assert!(matches!(
+        MemtableStore::open(dir.path().join("db.sac"), options()),
+        Err(Error::Corrupt(message)) if message == "secondary WAL on legacy store"
+    ));
+    assert!(names.map(read) == before);
+}
+
+#[test]
+fn a_closed_store_reopens_while_copies_of_its_descriptors_are_open() {
+    let (dir, mut store) = create();
+    for flush in [false, true, false] {
+        store.put(b"key", &[u8::from(flush)]).unwrap();
+        // A process that another thread is starting inherits these until it
+        // runs its program. A duplicate shares the lock in the same way.
+        let inherited = {
+            let wal = store.shared.wal.lock().unwrap();
+            let checkpoint = store.shared.checkpoint.lock().unwrap();
+            let native = &checkpoint.store;
+            [
+                native.file.lock().unwrap().try_clone().unwrap(),
+                wal.file.try_clone().unwrap(),
+            ]
+        };
+        assert!(matches!(
+            MemtableStore::open(dir.path().join("db.sac"), options()),
+            Err(Error::Busy)
+        ));
+        if flush {
+            store.close().unwrap();
+        } else {
+            drop(store);
+        }
+        store = MemtableStore::open(dir.path().join("db.sac"), options()).unwrap();
+        assert_eq!(store.get(b"key").unwrap(), Some(vec![u8::from(flush)]));
+        drop(inherited);
+    }
 }
 
 #[test]
@@ -950,7 +1077,7 @@ fn admission_wait_does_not_schedule_an_unnecessary_active_checkpoint() {
     let caller = store.clone();
     let (sent, received) = std::sync::mpsc::channel();
     let operation = thread::spawn(move || sent.send(caller.put(b"blocked", &[3; 2048])).unwrap());
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + HANG;
     while store.statistics().unwrap().backpressure_waits == 0 {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(1));
@@ -959,10 +1086,7 @@ fn admission_wait_does_not_schedule_an_unnecessary_active_checkpoint() {
     assert_eq!(store.state().unwrap().requested, target);
     assert_eq!(store.get(b"active").unwrap(), Some(vec![2; 256]));
     pause.release();
-    received
-        .recv_timeout(Duration::from_secs(10))
-        .unwrap()
-        .unwrap();
+    received.recv_timeout(HANG).unwrap().unwrap();
     operation.join().unwrap();
     let stats = store.statistics().unwrap();
     assert_eq!(stats.checkpoints, 1);
@@ -1017,4 +1141,267 @@ fn io_statistics_distinguish_acknowledgement_and_checkpoint_barriers() {
     assert!(checkpointed.io.checkpoint_retire_total_ns > 0);
     assert_eq!(checkpointed.pending_memory_bytes, 0);
     assert_eq!(store.get(b"key").unwrap(), Some(vec![2; 1024]));
+}
+
+/// Stops every log flush until the test lets it go on.
+struct Flushes {
+    entered: std::sync::mpsc::Receiver<()>,
+    release: std::sync::mpsc::Sender<()>,
+}
+impl Flushes {
+    fn stop(store: &MemtableStore) -> Self {
+        let (entered, receiver) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let resume = Mutex::new(resume);
+        *store.shared.synced.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered.send(());
+            let _ = resume.lock().unwrap().recv();
+        }));
+        Self {
+            entered: receiver,
+            release,
+        }
+    }
+    fn wait(&self) {
+        self.entered.recv_timeout(HANG).unwrap();
+    }
+}
+
+/// One writer flushes alone while `followers` queue up. Returns when the flush
+/// of the group that the followers then form has ended but not returned.
+fn group(
+    store: &Arc<MemtableStore>,
+    flushes: &Flushes,
+    followers: u8,
+) -> std::sync::mpsc::Receiver<Result<u64>> {
+    let (sent, received) = std::sync::mpsc::channel();
+    let write = |key: u8| {
+        let (store, sent) = (store.clone(), sent.clone());
+        thread::spawn(move || {
+            let result = store.put(&[key], b"value");
+            drop(store);
+            sent.send(result).unwrap();
+        });
+    };
+    write(0);
+    flushes.wait();
+    for key in 1..=followers {
+        write(key);
+    }
+    let deadline = Instant::now() + HANG;
+    while store.shared.commit_queue.lock().unwrap().waiting.len() < usize::from(followers) {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
+    flushes.release.send(()).unwrap();
+    assert_eq!(received.recv_timeout(HANG).unwrap().unwrap(), 1);
+    flushes.wait();
+    received
+}
+
+#[test]
+fn every_writer_of_a_group_returns_when_a_checkpoint_fails_during_its_flush() {
+    let (dir, store) = create();
+    let store = Arc::new(store);
+    let flushes = Flushes::stop(&store);
+    let received = group(&store, &flushes, 5);
+    // What the worker does when a checkpoint fails.
+    store.shared.poison("injected checkpoint failure".into());
+    flushes.release.send(()).unwrap();
+    for _ in 0..5 {
+        assert!(matches!(
+            received.recv_timeout(HANG).expect("a writer hangs"),
+            Err(Error::Poisoned)
+        ));
+    }
+    // The group was durable, so opening the store again finds it.
+    drop(Arc::into_inner(store).expect("no writer holds the store"));
+    let store = MemtableStore::open(dir.path().join("db.sac"), options()).unwrap();
+    assert_eq!(store.snapshot().unwrap().len(), 6);
+}
+
+#[test]
+fn every_writer_returns_when_the_leader_of_its_group_panics() {
+    let (_dir, store) = create();
+    let store = Arc::new(store);
+    let flushes = Flushes::stop(&store);
+    let (sent, received) = std::sync::mpsc::channel();
+    let write = |key: u8| {
+        let (store, sent) = (store.clone(), sent.clone());
+        thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                store.put(&[key], b"value")
+            }));
+            let _ = sent.send(matches!(result, Ok(Ok(_))));
+        });
+    };
+    write(0);
+    flushes.wait();
+    for key in 1..=5 {
+        write(key);
+    }
+    let deadline = Instant::now() + HANG;
+    while store.shared.commit_queue.lock().unwrap().waiting.len() < 5 {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
+    // Poison `shared.state` BEFORE releasing `flushes` so write(0) cannot
+    // observe an unpoisoned state and race ahead of the panic thread.
+    let shared = store.shared.clone();
+    let _ = thread::spawn(move || {
+        let _state = shared.state.lock().unwrap();
+        panic!("poison the state");
+    })
+    .join();
+    drop(flushes);
+    let mut acknowledged = 0;
+    for _ in 0..6 {
+        acknowledged += u32::from(received.recv_timeout(HANG).expect("a writer hangs"));
+    }
+    assert_eq!(acknowledged, 0);
+}
+
+fn numbered(i: u32) -> Vec<u8> {
+    format!("user/{i:08}").into_bytes()
+}
+fn put_all(store: &MemtableStore, keys: impl IntoIterator<Item = u32>, value: &[u8]) {
+    let keys: Vec<_> = keys.into_iter().map(numbered).collect();
+    for keys in keys.chunks(MAX_BATCH) {
+        let batch: Vec<_> = keys
+            .iter()
+            .map(|key| Mutation::Put { key, value })
+            .collect();
+        store.write_batch(&batch).unwrap();
+    }
+}
+fn delete_all(store: &MemtableStore, keys: impl IntoIterator<Item = u32>) {
+    let keys: Vec<_> = keys.into_iter().map(numbered).collect();
+    for keys in keys.chunks(MAX_BATCH) {
+        let batch: Vec<_> = keys.iter().map(|key| Mutation::Delete { key }).collect();
+        store.write_batch(&batch).unwrap();
+    }
+}
+
+#[test]
+fn a_checkpoint_of_deletions_writes_each_page_once() {
+    let (_dir, store) = create();
+    put_all(&store, 0..20_000, &[7; 32]);
+    store.flush().unwrap();
+    let full = store.statistics().unwrap().file_bytes;
+    delete_all(&store, (0..20_000).step_by(2));
+    store.flush().unwrap();
+    let grown = store.statistics().unwrap().file_bytes - full;
+    // Rewriting a page for each deletion took over 60 MB here. One batch of 512
+    // writes the few leaves that it touches and the branch above them.
+    assert!(
+        grown < 4 * 1024 * 1024,
+        "10,000 deletions wrote {grown} bytes"
+    );
+    let snapshot = store.snapshot().unwrap();
+    assert_eq!(snapshot.len(), 10_000);
+    for (i, row) in snapshot.iter().enumerate() {
+        let (key, value) = row.unwrap();
+        assert_eq!((key, value), (numbered(2 * i as u32 + 1), vec![7; 32]));
+    }
+    snapshot.verify().unwrap();
+    // Deleting what is left ends with the empty directory.
+    delete_all(&store, 0..20_000);
+    store.flush().unwrap();
+    assert_eq!(store.snapshot().unwrap().iter().count(), 0);
+    assert!(store.state().unwrap().base.is_empty());
+}
+
+#[test]
+fn opening_reads_the_recorded_totals_and_not_the_directory() {
+    let (dir, store) = create();
+    put_all(&store, 0..50_000, &[7; 32]);
+    let path = dir.path().join("db.sac");
+    store.close().unwrap();
+    let store = MemtableStore::open(&path, options()).unwrap();
+    let read = store
+        .state()
+        .unwrap()
+        .base
+        .reader
+        .physical_statistics()
+        .read_bytes;
+    let statistics = store.statistics().unwrap();
+    assert_eq!(statistics.live_entries, 50_000);
+    assert_eq!(statistics.logical_bytes, 50_000 * 32);
+    assert!(
+        read < statistics.file_bytes / 4,
+        "opening read {read} of {} bytes",
+        statistics.file_bytes
+    );
+    store.snapshot().unwrap().verify().unwrap();
+}
+
+#[test]
+fn checkpoints_without_totals_are_counted_and_wrong_totals_are_found() {
+    for (payload, wrong) in [(None, false), (Some((2, 6)), false), (Some((3, 6)), true)] {
+        let (dir, store) = create();
+        store.put(b"a", b"one").unwrap();
+        store.put(b"b", b"two").unwrap();
+        store.flush().unwrap();
+        {
+            let mut checkpoint = store.shared.checkpoint.lock().unwrap();
+            let (directory, id) = (checkpoint.directory, checkpoint.id);
+            let mut fields = vec![cbor::Value::Bytes(id.to_vec()), cbor::Value::Uint(2)];
+            if let Some((entries, bytes)) = payload {
+                fields.extend([cbor::Value::Uint(entries), cbor::Value::Uint(bytes)]);
+            }
+            let store = &mut checkpoint.store;
+            let body = cbor::encode(&cbor::Value::Array(vec![
+                cbor::Value::Text(PROFILE.into()),
+                cbor::Value::Text("root".into()),
+                cbor::Value::Uint(1),
+                cbor::Value::Bytes(cbor::encode(&cbor::Value::Array(fields))),
+            ]));
+            let root = store.put(8, 1, &body, &[directory]).unwrap();
+            let profile = Profile {
+                id: PROFILE.into(),
+                version: 1,
+                root,
+            };
+            let snapshot =
+                resources::snapshot(store, directory, vec![profile], Vec::new()).unwrap();
+            store.publish(snapshot).unwrap();
+        }
+        drop(store);
+        let store = MemtableStore::open(dir.path().join("db.sac"), options()).unwrap();
+        let snapshot = store.snapshot().unwrap();
+        assert_eq!(snapshot.len(), if wrong { 3 } else { 2 });
+        assert_eq!(snapshot.verify().is_err(), wrong);
+        assert_eq!(snapshot.get(b"b").unwrap().as_deref(), Some(&b"two"[..]));
+    }
+}
+
+#[test]
+fn a_failed_compaction_leaves_the_store_usable() {
+    let (dir, store) = create();
+    put_all(&store, 0..100, b"value");
+    store.flush().unwrap();
+    // A job for another file fails before anything is replaced.
+    let (_other, other) = create();
+    let job = other.shared.prepare_compaction().unwrap();
+    assert!(store.shared.replace_file(job, None).is_err());
+    assert!(store.statistics().unwrap().failure.is_none());
+    store.put(b"after", b"value").unwrap();
+    store.compact().unwrap();
+    store.close().unwrap();
+    let store = MemtableStore::open(dir.path().join("db.sac"), options()).unwrap();
+    assert_eq!(store.snapshot().unwrap().len(), 101);
+}
+
+#[test]
+fn names_of_keys_keep_their_order_and_reject_other_spellings() {
+    let keys: [&[u8]; 7] = [b"", b"\0", b"\0\0", b"\0\x01", b"\x09", b"\x0a", b"\xff"];
+    let names: Vec<_> = keys.iter().map(|key| file_name(key)).collect();
+    assert!(names.is_sorted());
+    for (key, name) in keys.iter().zip(&names) {
+        assert_eq!(file_key(name).unwrap(), *key);
+    }
+    for name in [&b""[..], b"0", b"k0", b"kAB", b"kg0", b"k0:"] {
+        assert!(file_key(name).is_err());
+    }
 }

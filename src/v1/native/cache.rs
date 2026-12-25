@@ -1,8 +1,11 @@
+/// Memory of a cache of decoded objects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CacheUsage {
+    /// The configured limit.
     pub budget: usize,
     /// Resident decoded payloads, physical read windows, indexes and idle codec workspace.
     pub decoded_bytes: usize,
+    /// Bytes that open readers keep outside of the limit.
     pub pinned_metadata_bytes: usize,
 }
 fn next_file_identity() -> u64 {

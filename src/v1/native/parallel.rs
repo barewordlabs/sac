@@ -73,6 +73,7 @@ impl Frames<'_> {
 struct Totals {
     decoded: AtomicU64,
     edges: AtomicU64,
+    auxiliary_memory: AtomicUsize,
     stop: AtomicBool,
 }
 
@@ -80,6 +81,14 @@ fn add(total: &AtomicU64, amount: u64, limit: u64, label: &'static str) -> Resul
     let before = total.fetch_add(amount, Relaxed);
     if before.saturating_add(amount) > limit {
         return Err(Error::Limit(label));
+    }
+    Ok(())
+}
+
+fn add_memory(total: &AtomicUsize, amount: usize, limit: usize) -> Result<()> {
+    let before = total.fetch_add(amount, Relaxed);
+    if before.saturating_add(amount) > limit {
+        return Err(Error::Limit("validation auxiliary memory"));
     }
     Ok(())
 }
@@ -93,8 +102,14 @@ struct Scratch {
     roles: Vec<validation::Role>,
 }
 
-/// Roles of children that another thread had not authenticated yet.
-type Deferred = Vec<(usize, validation::Role)>;
+/// Per-worker deferred checks and authenticated profile root digests, returned
+/// once per worker without shared-lock contention or duplicate frame reads.
+#[derive(Default)]
+struct WorkerOutput {
+    deferred_roles: Vec<(usize, validation::Role)>,
+    deferred_profiles: Vec<(usize, [u8; 32])>,
+    found_profiles: Vec<(usize, [u8; 32])>,
+}
 
 fn authenticate_block(
     frames: &Frames<'_>,
@@ -102,7 +117,7 @@ fn authenticate_block(
     scratch: &mut Scratch,
     limits: &resources::Limits,
     totals: &Totals,
-    deferred: &mut Deferred,
+    output: &mut WorkerOutput,
 ) -> Result<()> {
     let Scratch {
         bytes,
@@ -110,6 +125,7 @@ fn authenticate_block(
         children,
         roles,
     } = scratch;
+    let aux_limit = limits.max_memory_bytes.max(64 * 1024);
     let range = frames.blocks[block]..frames.blocks[block + 1];
     let start = frames.offsets[range.start];
     let last = range.end - 1;
@@ -142,6 +158,14 @@ fn authenticate_block(
         )?;
         let fact = validation::Fact::from_frame(&view)?;
         frames.facts[index].store(u32::from_le_bytes(fact.encode()) + 1, Relaxed);
+        if let Some(digest) = schema::profile_root_digest(view.kind, view.version, view.body) {
+            add_memory(
+                &totals.auxiliary_memory,
+                size_of::<(usize, [u8; 32])>(),
+                aux_limit,
+            )?;
+            output.found_profiles.push((index, digest));
+        }
         if view.child_count() == 0 {
             continue;
         }
@@ -166,29 +190,34 @@ fn authenticate_block(
             if let Some(required) = validation::Role::from_core(role) {
                 return roles[child].merge(required);
             }
-            // Profile bindings compare text, so they need the child's body.
-            let reference = parent.children[child];
-            let mut frame = vec![0; reference.address.length as usize];
-            counted_read_at(
-                frames.file,
-                &mut frame,
-                reference.address.offset,
-                frames.io,
-                ReadClass::Object,
-            )?;
-            let fetched = wire::decode_frame(reference, &frame, frames.first, frames.end)?;
-            role.check::<false>(schema::CoreShape {
-                kind: fetched.kind,
-                version: fetched.version,
-                bytes: &fetched.bytes,
-                child_count: fetched.children.len(),
-            })?;
-            roles[child].merge(validation::Role::from_core(schema::CoreRole::Kinds(8, 8)).unwrap())
+            // Profile bindings are verified against the compact digest recorded
+            // when the kind-8 child frame itself is authenticated once, never by
+            // re-reading or re-decompressing the child frame from disk.
+            if let schema::CoreRole::Profile { namespace, version } = role {
+                let child_index = frames.find(parent.children[child])?;
+                add_memory(
+                    &totals.auxiliary_memory,
+                    size_of::<(usize, [u8; 32])>(),
+                    aux_limit,
+                )?;
+                output.deferred_profiles.push((
+                    child_index,
+                    schema::profile_binding_digest(namespace, version),
+                ));
+                return roles[child]
+                    .merge(validation::Role::from_core(schema::CoreRole::Kinds(8, 8)).unwrap());
+            }
+            Ok(())
         })?;
         for (child, role) in children.iter().zip(roles.iter()) {
             let child = frames.find(*child)?;
             if !frames.check(child, *role)? {
-                deferred.push((child, *role));
+                add_memory(
+                    &totals.auxiliary_memory,
+                    size_of::<(usize, validation::Role)>(),
+                    aux_limit,
+                )?;
+                output.deferred_roles.push((child, *role));
             }
         }
     }
@@ -202,6 +231,7 @@ fn authenticate(
     io: &PhysicalCounters,
     limits: &resources::Limits,
     threads: usize,
+    advance: &(dyn Fn(u64) + Sync),
 ) -> Result<ValidationReport> {
     let started = Instant::now();
     let (first, end) = (reader.first_record_offset(), reader.trailer_offset());
@@ -265,8 +295,8 @@ fn authenticate(
 
     let totals = Totals::default();
     let next = AtomicUsize::new(0);
-    let work = || -> Result<Deferred> {
-        let (mut scratch, mut deferred) = (Scratch::default(), Vec::new());
+    let work = || -> Result<WorkerOutput> {
+        let (mut scratch, mut output) = (Scratch::default(), WorkerOutput::default());
         while !totals.stop.load(Relaxed) {
             let block = next.fetch_add(1, Relaxed);
             if block + 1 >= frames.blocks.len() {
@@ -275,17 +305,19 @@ fn authenticate(
             let result = if started.elapsed() > limits.max_elapsed {
                 Err(Error::Limit("validation elapsed work"))
             } else {
-                authenticate_block(&frames, block, &mut scratch, limits, &totals, &mut deferred)
+                authenticate_block(&frames, block, &mut scratch, limits, &totals, &mut output)
             };
             if result.is_err() {
                 totals.stop.store(true, Relaxed);
                 result?;
             }
+            let bound = |row: usize| frames.offsets.get(row).copied().unwrap_or(end);
+            advance(bound(frames.blocks[block + 1]) - bound(frames.blocks[block]));
         }
-        Ok(deferred)
+        Ok(output)
     };
     let threads = threads.clamp(1, frames.blocks.len().max(1));
-    let deferred = std::thread::scope(|scope| {
+    let outputs = std::thread::scope(|scope| {
         let threads: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
         threads
             .into_iter()
@@ -296,10 +328,29 @@ fn authenticate(
             })
             .collect::<Result<Vec<_>>>()
     })?;
-    // Every fact is present now, because every thread finished.
-    for (child, role) in deferred.into_iter().flatten() {
-        if !frames.check(child, role)? {
+    // Every fact and profile root digest is present now, because every thread
+    // finished. Verify kind/role constraints first so a non-kind-8 child
+    // reports the kind error before profile-binding mismatch.
+    let mut profile_roots = std::collections::HashMap::new();
+    let mut deferred_profiles = Vec::new();
+    for output in outputs {
+        for (child, role) in output.deferred_roles {
+            if !frames.check(child, role)? {
+                return Err(corrupt("reachable frame was not authenticated"));
+            }
+        }
+        for (index, digest) in output.found_profiles {
+            profile_roots.insert(index, digest);
+        }
+        deferred_profiles.extend(output.deferred_profiles);
+    }
+    let kind8 = validation::Role::from_core(schema::CoreRole::Kinds(8, 8)).unwrap();
+    for (child, expected) in deferred_profiles {
+        if !frames.check(child, kind8)? {
             return Err(corrupt("reachable frame was not authenticated"));
+        }
+        if profile_roots.get(&child) != Some(&expected) {
+            return Err(corrupt("profile declaration root binding mismatch"));
         }
     }
     Ok(ValidationReport {
@@ -318,12 +369,16 @@ impl NativeReader {
     /// needs `ArchiveReader::verify_commit_namespace` for resource geometry.
     /// An error does not prove that the commit is invalid: the problem can be
     /// in a frame that the commit does not reach. Those methods decide then.
+    ///
+    /// `advance` receives the number of archive bytes that each finished step
+    /// covered, from several threads.
     pub fn validate_sealed(
         &self,
         limits: &resources::Limits,
         threads: usize,
+        advance: &(dyn Fn(u64) + Sync),
     ) -> Result<ValidationReport> {
-        authenticate(&self.file, &self.reader, &self.io, limits, threads)
+        authenticate(&self.file, &self.reader, &self.io, limits, threads, advance)
     }
 }
 
@@ -351,7 +406,7 @@ mod tests {
             Ok(())
         };
         Some(Outcome {
-            parallel: reader.validate_sealed(&limits, 4),
+            parallel: reader.validate_sealed(&limits, 4, &|_| ()),
             serial: serial(),
         })
     }
@@ -406,8 +461,16 @@ mod tests {
             let limits = Limits::default();
             let serial = reader.validate().unwrap();
             for threads in [0, 1, 2, 16] {
-                let report = reader.validate_sealed(&limits, threads).unwrap();
+                let covered = AtomicU64::new(0);
+                let advance = |bytes| {
+                    covered.fetch_add(bytes, Relaxed);
+                };
+                let report = reader.validate_sealed(&limits, threads, &advance).unwrap();
                 assert_eq!(report.objects, serial.objects, "{files} files");
+                // The steps add up to all frames, once each.
+                let trailer = reader.reader().trailer_offset();
+                let first = reader.reader().first_record_offset();
+                assert_eq!(covered.into_inner(), trailer - first);
             }
             for limits in [
                 Limits {
@@ -432,7 +495,7 @@ mod tests {
                 },
             ] {
                 assert!(matches!(
-                    reader.validate_sealed(&limits, 4),
+                    reader.validate_sealed(&limits, 4, &|_| ()),
                     Err(Error::Limit(_))
                 ));
             }
@@ -441,7 +504,7 @@ mod tests {
                 max_memory_bytes: 16 * serial.objects as usize,
                 ..Limits::default()
             };
-            reader.validate_sealed(&tight, 4).unwrap();
+            reader.validate_sealed(&tight, 4, &|_| ()).unwrap();
         }
     }
 
@@ -627,5 +690,63 @@ mod tests {
                 other => panic!("case {index}: {reason}: {other:?}"),
             }
         }
+    }
+
+    /// Many unreachable snapshots referencing one large compressed kind-8
+    /// profile root must decode that kind-8 frame only once, never bypassing
+    /// `max_decoded_bytes` or re-reading from disk.
+    #[test]
+    fn repeated_profile_references_do_not_amplify_decompression_or_reads() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("profile-amp.sac");
+        let mut store = MemoryStore::sealed();
+        store.set_compression_level(1);
+        let dir_ref = ArchiveBuilder::new(&mut store).finish_directory().unwrap();
+        // One 512 KiB compressible kind-8 profile root.
+        let root_val = Value::Array(vec![
+            Value::Text("org.test".into()),
+            Value::Text("root".into()),
+            Value::Uint(1),
+            Value::Bytes(vec![0x55; 512 * 1024]),
+        ]);
+        let profile_root = store.put(8, 1, &encode(&root_val), &[]).unwrap();
+        let profile = Profile {
+            id: "org.test".into(),
+            version: 1,
+            root: profile_root,
+        };
+        // 64 snapshots referencing the same 512 KiB profile root (32 MiB if re-decoded).
+        let mut last_snapshot = None;
+        for i in 0..64u64 {
+            let unique_dir = {
+                let mut b = ArchiveBuilder::new(&mut store);
+                b.add_file(&path_from_str(&format!("f{i}")).unwrap(), b"x")
+                    .unwrap();
+                b.finish_directory().unwrap()
+            };
+            last_snapshot = Some(
+                resources::snapshot(&mut store, unique_dir, vec![profile.clone()], vec![]).unwrap(),
+            );
+        }
+        let _ = dir_ref;
+        store.publish(last_snapshot.unwrap()).unwrap();
+        let archive_bytes = store.as_bytes().to_vec();
+        std::fs::write(&path, &archive_bytes).unwrap();
+
+        let reader = NativeReader::open(&path).unwrap();
+        // 2 MiB decoded budget easily covers decoding every frame ONCE (~550 KiB),
+        // but would fail immediately if the 512 KiB profile root were re-decoded 64x.
+        let limits = Limits {
+            max_decoded_bytes: 2 * 1024 * 1024,
+            ..Limits::default()
+        };
+        let report = reader.validate_sealed(&limits, 4, &|_| ()).unwrap();
+        assert!(report.decoded_bytes < 1024 * 1024);
+        assert!(
+            reader.io.snapshot().object_bytes <= archive_bytes.len() as u64,
+            "kind-8 profile root must not be re-read from disk: read {} vs file {}",
+            reader.io.snapshot().object_bytes,
+            archive_bytes.len()
+        );
     }
 }

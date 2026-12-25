@@ -2,6 +2,9 @@
 use sac::{Error, MemtableOptions, MemtableStore, Mutation, NativeReader};
 use std::time::{Duration, Instant};
 
+/// When a wait counts as hung. One flush can take seconds on a busy disk.
+const HANG: Duration = Duration::from_secs(120);
+
 fn options() -> MemtableOptions {
     MemtableOptions {
         flush_interval: Duration::from_secs(3600),
@@ -98,7 +101,7 @@ fn memory_and_wal_pressure_checkpoint_without_exceeding_bounds() {
 }
 
 #[test]
-fn idle_timer_flushes_and_reports_checkpoint_errors() {
+fn idle_timer_flushes_without_further_calls() {
     let dir = tempfile::tempdir().unwrap();
     let store = MemtableStore::create(
         dir.path().join("db.sac"),
@@ -110,27 +113,12 @@ fn idle_timer_flushes_and_reports_checkpoint_errors() {
     )
     .unwrap();
     store.put(b"key", b"value").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + HANG;
     while store.statistics().unwrap().checkpoint_sequence < 1 {
         assert!(Instant::now() < deadline, "timer did not checkpoint");
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(store.statistics().unwrap().pending_entries, 0);
-    // Simulate a namespace failure while the next checkpoint is pending.
-    store.put(b"next", b"value").unwrap();
-    std::fs::rename(dir.path().join("db.sac"), dir.path().join("moved.sac")).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while store.statistics().unwrap().failure.is_none() {
-        assert!(
-            Instant::now() < deadline,
-            "worker did not report the failure"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(matches!(
-        store.put(b"later", b"value"),
-        Err(Error::Poisoned)
-    ));
 }
 
 #[test]
@@ -212,6 +200,48 @@ fn acknowledged_wal_survives_abrupt_process_exit() {
     store.close().unwrap();
     let store = MemtableStore::open(path, options()).unwrap();
     assert_eq!(store.statistics().unwrap().recovered_batches, 0);
+}
+
+/// A process inherits every descriptor until it runs its program. The locks of
+/// a store must end when the store does, not when those copies are closed.
+#[test]
+fn a_store_reopens_while_other_threads_start_processes() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.sac");
+    drop(MemtableStore::create(&path, [1; 16], options()).unwrap());
+    let stopped = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let _stop = Stop(&stopped);
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while !stopped.load(Ordering::Relaxed) {
+                    std::process::Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", "no test has this name"])
+                        .stdout(std::process::Stdio::null())
+                        .status()
+                        .unwrap();
+                }
+            });
+        }
+        for round in 0..12u8 {
+            let store = MemtableStore::open(&path, options()).unwrap();
+            store.put(b"round", &[round]).unwrap();
+            if round % 2 == 0 {
+                store.close().unwrap();
+            } else {
+                drop(store);
+            }
+        }
+    });
+    let store = MemtableStore::open(&path, options()).unwrap();
+    assert_eq!(store.get(b"round").unwrap(), Some(vec![11]));
 }
 
 #[test]
@@ -359,4 +389,68 @@ fn foreground_writes_and_base_reads_overlap_repeated_background_checkpoints() {
     assert_eq!(store.statistics().unwrap().live_entries, 53);
     store.close().unwrap();
     NativeReader::open(path).unwrap().validate().unwrap();
+}
+
+#[test]
+fn concurrent_writers_group_commit_with_strict_sequences_and_durability() {
+    use std::sync::{Arc, Barrier};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("group_commit.sac");
+    let opts = MemtableOptions {
+        max_memory_bytes: 4 * 1024 * 1024,
+        max_wal_bytes: 8 * 1024 * 1024,
+        // Keep checkpoints idle during the burst so every group-committed WAL
+        // batch is verified via WAL replay on reopen.
+        flush_interval: Duration::from_secs(60),
+        ..options()
+    };
+    let store = Arc::new(MemtableStore::create(&path, [9; 16], opts.clone()).unwrap());
+    let threads = 8u8;
+    let per_thread = 25u8;
+    let barrier = Arc::new(Barrier::new(threads as usize));
+    std::thread::scope(|scope| {
+        for t in 0..threads {
+            let store = &store;
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                for i in 0..per_thread {
+                    let key = [t, i];
+                    let val = [t, i, i.wrapping_mul(3)];
+                    store.put(&key, &val).unwrap();
+                    if i % 5 == 0 {
+                        store.delete(&key).unwrap();
+                    }
+                }
+            });
+        }
+    });
+    let stats = store.statistics().unwrap();
+    // 8 threads * (25 puts + 5 deletes) = 240 batches; 8 * 20 = 160 live keys.
+    assert_eq!(stats.sequence, 240);
+    assert_eq!(stats.io.wal_batches, 240);
+    assert_eq!(stats.live_entries, 160);
+    // Drop without checkpointing so reopen replays all group-committed WAL records.
+    drop(store);
+
+    let reopened = MemtableStore::open(&path, opts).unwrap();
+    let reopened_stats = reopened.statistics().unwrap();
+    assert_eq!(reopened_stats.recovered_batches, 240);
+    assert_eq!(reopened_stats.sequence, 240);
+    assert_eq!(reopened_stats.live_entries, 160);
+    for t in 0..threads {
+        for i in 0..per_thread {
+            let key = [t, i];
+            if i % 5 == 0 {
+                assert_eq!(reopened.get(&key).unwrap(), None);
+            } else {
+                assert_eq!(
+                    reopened.get(&key).unwrap().as_deref(),
+                    Some(&[t, i, i.wrapping_mul(3)][..])
+                );
+            }
+        }
+    }
+    reopened.close().unwrap();
+    NativeReader::open(&path).unwrap().validate().unwrap();
 }

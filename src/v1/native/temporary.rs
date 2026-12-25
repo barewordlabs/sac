@@ -25,11 +25,16 @@ impl Mapping {
     }
 }
 pub(super) const MAX_DISK: u64 = 64 * 1024 * 1024 * 1024;
+/// Use of temporary disk space.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct TemporaryIoStatistics {
+    /// Bytes in use.
     pub reserved_bytes: u64,
+    /// Largest number of bytes in use.
     pub peak_reserved_bytes: u64,
+    /// Bytes read.
     pub read_bytes: u64,
+    /// Bytes written.
     pub write_bytes: u64,
 }
 struct BudgetState {

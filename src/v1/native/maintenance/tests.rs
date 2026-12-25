@@ -119,9 +119,6 @@ fn quotas_fail_without_a_transaction_or_source_mutation() {
         }
         assert!(store.compact_in_place(o).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), original);
-        assert!(!leases::pending(
-            &leases::domain(store.file.get_mut().unwrap()).unwrap()
-        ));
     }
 }
 #[test]
@@ -148,54 +145,20 @@ fn crash_child() {
     }
     panic!("fault was not reached");
 }
-#[test]
-fn killed_processes_recover_before_admission() {
-    for point in [
-        "punch",
-        "plan",
-        "progress-initial",
-        "manifest",
-        "redo",
-        "partial-data",
-        "data-sync",
-        "progress",
-        "partial-preamble",
-        "preamble",
-        "partial-slot",
-        "slot",
-        "truncate",
-        "commit",
-        "reuse-redo",
-        "reuse-partial",
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("live");
-        let store = fixture(&path);
-        let hash = store.root().unwrap().root.hash;
-        let ino = std::fs::metadata(&path).unwrap().ino();
-        drop(store);
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "v1::native::maintenance::tests::crash_child",
-                "--nocapture",
-            ])
-            .env("SAC_TEST_MAINTENANCE_FILE", &path)
-            .env("SAC_TEST_MAINTENANCE_FAULT", point)
-            .status()
-            .unwrap();
-        assert_eq!(status.code(), Some(86), "{point}");
-        if !matches!(point, "commit" | "plan" | "progress-initial" | "punch") {
-            assert!(
-                matches!(NativeReader::open(&path), Err(Error::RecoveryRequired)),
-                "{point}"
-            );
-        }
-        let store = NativeStore::open(&path, true).unwrap();
-        verify(&store, hash);
-        assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino, "{point}");
-    }
-}
+/// Everything that a killed process can leave, in the order in which it happens.
+const SLIDE: [&str; 11] = [
+    "journal",
+    "note",
+    "redo",
+    "partial-data",
+    "data-sync",
+    "partial-preamble",
+    "preamble",
+    "partial-slot",
+    "slot",
+    "truncate",
+    "commit",
+];
 fn crash(path: &Path, point: &str) {
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
@@ -209,114 +172,226 @@ fn crash(path: &Path, point: &str) {
         .unwrap();
     assert_eq!(status.code(), Some(86), "{point}");
 }
-/// Replace the contents of the same inode, as copying a backup over a path does.
-fn restore(path: &Path, bytes: &[u8]) {
-    let ino = std::fs::metadata(path).unwrap().ino();
-    std::fs::write(path, bytes).unwrap();
-    assert_eq!(std::fs::metadata(path).unwrap().ino(), ino);
-}
-fn journal(path: &Path) -> PathBuf {
-    leases::domain(&File::open(path).unwrap()).unwrap()
+fn interrupted(path: &Path) -> bool {
+    is_interrupted(&File::open(path).unwrap()).unwrap()
 }
 #[test]
-fn journal_of_an_interrupted_slide_never_changes_a_restored_file_it_does_not_describe() {
-    // The first three points leave a file the journal still describes once the
-    // backup is back: nothing durable depends on moved frames, so the slide
-    // completes. At the later points the journal records moved frames that
-    // the restored file does not have. It is stale and must be dropped.
-    for (point, stale) in [
-        ("manifest", false),
-        ("redo", false),
-        ("partial-data", false),
-        ("progress", true),
-        ("preamble", true),
-        ("slot", true),
-        ("truncate", true),
-    ] {
+fn killed_processes_recover_before_admission() {
+    let reuse = ["punch", "reuse-redo", "reuse-partial", "reuse-data"];
+    for point in SLIDE.into_iter().chain(reuse) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live");
+        let store = fixture(&path);
+        let hash = store.root().unwrap().root.hash;
+        let row = std::fs::metadata(&path).unwrap();
+        drop(store);
+        crash(&path, point);
+        let expected = !matches!(point, "journal" | "commit" | "punch");
+        assert_eq!(interrupted(&path), expected, "{point}");
+        if expected {
+            // These cannot complete the change, so they must reject the file.
+            let bytes = std::fs::read(&path).unwrap();
+            let open = Reader::open_at(&bytes);
+            assert!(matches!(open, Err(Error::RecoveryRequired)), "{point}");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        let store = NativeStore::open(&path, true).unwrap();
+        verify(&store, hash);
+        drop(store);
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(after.ino(), row.ino(), "{point}");
+        assert!(!interrupted(&path), "{point}");
+        if SLIDE[1..].contains(&point) {
+            assert!(after.len() < row.len(), "{point}");
+        } else if point == "journal" {
+            // Not even a copy was necessary to get rid of an unused journal.
+            assert_eq!(after.len(), row.len());
+        }
+        // Nothing else is there, and nothing remains to be done.
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, ["live"], "{point}");
+        let bytes = std::fs::read(&path).unwrap();
+        drop(NativeStore::open(&path, true).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "{point}");
+    }
+}
+/// The journal is in the file, so it is there under another name, in a copy and
+/// through a hard link.
+#[test]
+fn an_interrupted_compaction_completes_wherever_the_file_goes() {
+    for point in SLIDE {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("live");
         let store = fixture(&path);
         let hash = store.root().unwrap().root.hash;
         drop(store);
-        let backup = std::fs::read(&path).unwrap();
         crash(&path, point);
-        restore(&path, &backup);
-        let store = NativeStore::open(&path, true).unwrap();
-        verify(&store, hash);
-        drop(store);
-        assert!(!leases::pending(&journal(&path)), "{point}");
-        if stale {
-            assert_eq!(std::fs::read(&path).unwrap(), backup, "{point}");
+        let [copy, link, moved] = ["copy", "link", "moved"].map(|name| dir.path().join(name));
+        std::fs::copy(&path, &copy).unwrap();
+        std::fs::hard_link(&path, &link).unwrap();
+        for path in [&copy, &link] {
+            verify(&NativeStore::open(path, true).unwrap(), hash);
         }
-        let store = NativeStore::open(&path, true).unwrap();
-        verify(&store, hash);
+        std::fs::rename(&path, &moved).unwrap();
+        verify(&NativeStore::open(&moved, false).unwrap(), hash);
     }
 }
+/// Whoever opens the file completes the change, also to read it.
 #[test]
-fn journal_is_dropped_when_an_older_version_of_the_file_is_restored() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("live");
-    let mut store = NativeStore::create_live(&path, [24; 16]).unwrap();
-    publish(&mut store, 1);
-    publish(&mut store, 2);
-    let older = store.root().unwrap().root.hash;
-    let backup = std::fs::read(&path).unwrap();
-    publish(&mut store, 3);
-    drop(store);
-    for point in ["manifest", "progress", "truncate"] {
-        crash(&path, point);
-        restore(&path, &backup);
-        let store = NativeStore::open(&path, true).unwrap();
-        verify_data(&store, older, 2);
+fn readers_complete_an_interrupted_change() {
+    use std::os::unix::fs::PermissionsExt;
+    for point in SLIDE.into_iter().chain(["reuse-partial"]) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live");
+        let store = fixture(&path);
+        let hash = store.root().unwrap().root.hash;
         drop(store);
-        assert!(!leases::pending(&journal(&path)), "{point}");
-        assert_eq!(std::fs::read(&path).unwrap(), backup, "{point}");
-        let mut store = NativeStore::open(&path, true).unwrap();
-        publish(&mut store, 3);
+        crash(&path, point);
+        let pending = interrupted(&path);
+        let mode = |mode| std::fs::set_permissions(&path, PermissionsExt::from_mode(mode)).unwrap();
+        if platform::uid() != 0 {
+            mode(0o400);
+            let open = NativeReader::open(&path);
+            assert_eq!(matches!(open, Err(Error::RecoveryRequired)), pending);
+            mode(0o600);
+        }
+        if pending {
+            // The change is only for the owner of a private file.
+            mode(0o644);
+            let open = NativeReader::open(&path);
+            assert!(matches!(open, Err(Error::RecoveryRequired)), "{point}");
+            mode(0o600);
+        }
+        let given = dir.path().join("given");
+        std::fs::copy(&path, &given).unwrap();
+        for reader in [
+            NativeReader::open(&path).unwrap(),
+            NativeReader::open_file(File::open(&given).unwrap()).unwrap(),
+        ] {
+            assert_eq!(reader.root().unwrap().root.hash, hash);
+            reader.validate().unwrap();
+        }
+        assert!(!interrupted(&path) && !interrupted(&given));
+        verify(&NativeStore::open(&path, false).unwrap(), hash);
     }
 }
 #[test]
-fn damaged_slide_output_fails_closed_and_resumes_after_repair() {
+fn a_crash_during_recovery_is_recovered_as_well() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("live");
     let store = fixture(&path);
     let hash = store.root().unwrap().root.hash;
     drop(store);
-    // Every frame has moved and the old layout is gone.
-    crash(&path, "preamble");
-    let good = std::fs::read(&path).unwrap();
-    let mut damaged = good.clone();
-    damaged[BOOTSTRAP_SIZE + 4096] ^= 1;
-    restore(&path, &damaged);
-    assert!(matches!(
-        NativeStore::open(&path, true),
-        Err(Error::Corrupt(message)) if message.contains("journal does not match")
-    ));
-    assert_eq!(std::fs::read(&path).unwrap(), damaged);
-    assert!(leases::pending(&journal(&path)));
-    restore(&path, &good);
-    let store = NativeStore::open(&path, true).unwrap();
-    verify(&store, hash);
+    crash(&path, "note");
+    // Each of these stops the recovery that opening the file starts.
+    for point in [
+        "redo",
+        "partial-data",
+        "data-sync",
+        "partial-slot",
+        "truncate",
+    ] {
+        crash(&path, point);
+        assert!(interrupted(&path), "{point}");
+    }
+    verify(&NativeStore::open(&path, true).unwrap(), hash);
 }
+/// A backup that is copied over the file replaces the journal as well.
 #[test]
-fn reuse_record_for_another_version_of_the_file_is_dropped_without_writing() {
+fn a_restored_file_has_nothing_to_do_with_the_interrupted_change() {
+    for point in SLIDE.into_iter().chain(["reuse-redo", "reuse-partial"]) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live");
+        let mut store = NativeStore::create_live(&path, [24; 16]).unwrap();
+        publish(&mut store, 1);
+        publish(&mut store, 2);
+        let older = store.root().unwrap().root.hash;
+        let backup = std::fs::read(&path).unwrap();
+        publish(&mut store, 3);
+        drop(store);
+        crash(&path, point);
+        let ino = std::fs::metadata(&path).unwrap().ino();
+        std::fs::write(&path, &backup).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino);
+        let store = NativeStore::open(&path, true).unwrap();
+        verify_data(&store, older, 2);
+        drop(store);
+        assert_eq!(std::fs::read(&path).unwrap(), backup, "{point}");
+    }
+}
+/// Change one byte of each part of the journal, and of the data, in turn.
+#[test]
+fn damage_during_an_interrupted_change_is_never_accepted() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("live");
-    let mut store = NativeStore::create_live(&path, [24; 16]).unwrap();
-    publish(&mut store, 1);
-    publish(&mut store, 2);
-    let older = store.root().unwrap().root.hash;
-    let backup = std::fs::read(&path).unwrap();
-    publish(&mut store, 3);
+    let store = fixture(&path);
+    let hash = store.root().unwrap().root.hash;
     drop(store);
-    crash(&path, "reuse-redo");
-    assert!(journal(&path).join("reuse").exists());
-    restore(&path, &backup);
-    let store = NativeStore::open(&path, true).unwrap();
-    verify_data(&store, older, 2);
+    // Some frames have moved, and the redo record of the last ones is needed.
+    crash(&path, "partial-data");
+    let good = std::fs::read(&path).unwrap();
+    let Found::Note(note) = Note::read(&File::open(&path).unwrap()).unwrap() else {
+        panic!("no note");
+    };
+    let at = note.at as usize;
+    let redo = 2 * 4096 + at;
+    assert_eq!(&good[redo..redo + 8], b"SAC1REDO");
+    for (part, offset) in [
+        ("note", 128 + 40),
+        ("slide", at + 100),
+        ("unused bytes of the slide", at + 3000),
+        ("rows", at + 4096 + 60),
+        ("redo header", redo + 30),
+        ("redo", redo + 200),
+        ("preamble", 20),
+        ("first frame", BOOTSTRAP_SIZE + 70),
+    ] {
+        let mut damaged = good.clone();
+        damaged[offset] ^= 1;
+        std::fs::write(&path, &damaged).unwrap();
+        // Either nothing can tell the difference, or the file is rejected.
+        match NativeStore::open(&path, true) {
+            Ok(store) => verify(&store, hash),
+            Err(Error::Corrupt(_)) => {
+                assert!(interrupted(&path), "{part}");
+                assert!(NativeReader::open(&path).is_err(), "{part}");
+            }
+            Err(error) => panic!("{part}: {error}"),
+        }
+    }
+    std::fs::write(&path, &good).unwrap();
+    verify(&NativeStore::open(&path, true).unwrap(), hash);
+}
+/// The note is written before the first change and removed after the last one,
+/// so an incomplete one means that all data is there. That is checked.
+#[test]
+fn an_incomplete_note_is_removed_if_the_data_is_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("live");
+    let store = fixture(&path);
+    let hash = store.root().unwrap().root.hash;
     drop(store);
-    assert!(!leases::pending(&journal(&path)));
-    assert_eq!(std::fs::read(&path).unwrap(), backup);
+    let good = std::fs::read(&path).unwrap();
+    crash(&path, "note");
+    let noted = std::fs::read(&path).unwrap();
+    for torn in [1, 8, 20, 100] {
+        let mut bytes = good.clone();
+        bytes[128..128 + torn].copy_from_slice(&noted[128..128 + torn]);
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(Reader::open_at(&bytes).is_err());
+        verify(&NativeStore::open(&path, true).unwrap(), hash);
+        assert_eq!(std::fs::read(&path).unwrap(), good);
+        // The same with damaged data.
+        bytes[BOOTSTRAP_SIZE + 70] ^= 1;
+        let commit = good.len() - 160 - 100;
+        bytes[commit] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(NativeStore::open(&path, true).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
 }
 #[test]
 fn pin_child() {
@@ -400,37 +475,6 @@ fn an_interior_frame_cannot_become_reclamation_authority() {
         .is_err()
     );
 }
-#[test]
-fn damaged_redo_fails_closed_and_can_resume_after_record_repair() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("live");
-    let store = fixture(&path);
-    let hash = store.root().unwrap().root.hash;
-    let journal = leases::domain(&store.file.lock().unwrap()).unwrap();
-    drop(store);
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "v1::native::maintenance::tests::crash_child",
-            "--nocapture",
-        ])
-        .env("SAC_TEST_MAINTENANCE_FILE", &path)
-        .env("SAC_TEST_MAINTENANCE_FAULT", "partial-data")
-        .status()
-        .unwrap();
-    assert_eq!(status.code(), Some(86));
-    let redo = std::fs::read(journal.join("redo")).unwrap();
-    let mut bad = redo.clone();
-    bad[20] ^= 1;
-    std::fs::write(journal.join("redo"), bad).unwrap();
-    let before = std::fs::read(&path).unwrap();
-    assert!(NativeStore::open(&path, true).is_err());
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-    std::fs::write(journal.join("redo"), redo).unwrap();
-    let store = NativeStore::open(&path, true).unwrap();
-    verify(&store, hash);
-}
-
 #[test]
 fn sweep_and_reuse_retire_deferred_rewrite_capabilities() {
     let dir = tempfile::tempdir().unwrap();
@@ -534,6 +578,18 @@ fn sealed_readers_do_not_require_live_reader_registry() {
         .status()
         .unwrap();
     assert!(status.success());
+}
+#[test]
+fn a_background_job_keeps_other_writers_out_after_its_store_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("live");
+    let mut store = fixture(&path);
+    let mut job = store.begin_reclamation(Default::default()).unwrap();
+    drop(store);
+    assert!(matches!(NativeStore::open(&path, true), Err(Error::Busy)));
+    job.reclaim().unwrap();
+    drop(job);
+    NativeStore::open(&path, true).unwrap().validate().unwrap();
 }
 #[test]
 fn background_job_keeps_writer_and_new_reader_generations_online() {
@@ -660,7 +716,4 @@ fn generation_overflow_is_rejected_before_committing_a_journal() {
         Err(Error::Limit("maintenance generation"))
     ));
     assert_eq!(std::fs::read(&path).unwrap(), before);
-    assert!(!leases::pending(
-        &leases::domain(store.file.get_mut().unwrap()).unwrap()
-    ));
 }

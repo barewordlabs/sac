@@ -8,10 +8,15 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+#[cfg(unix)]
+mod earlier;
 mod fresh;
 pub(crate) mod graph;
 #[cfg(unix)]
+mod journal;
+#[cfg(unix)]
 mod leases;
+mod lock;
 #[cfg(unix)]
 mod maintenance;
 mod memtable;
@@ -24,10 +29,12 @@ mod validation;
 #[cfg(windows)]
 mod windows;
 use fresh::FreshAppends;
+use lock::FileLock;
 #[cfg(unix)]
 pub use maintenance::{OnlineReclamation, ReclamationOptions, ReclamationStatistics};
 pub use memtable::{
-    MemtableIoStatistics, MemtableOptions, MemtableStatistics, MemtableStore, Mutation,
+    MemtableIoStatistics, MemtableOptions, MemtableRange, MemtableSnapshot, MemtableStatistics,
+    MemtableStore, MemtableV1Validator, MemtableValidator, Mutation,
 };
 pub use spill::ClosureCopy;
 use spill::{DiskRefs, DiskStack};
@@ -37,11 +44,16 @@ include!("native/metrics.rs");
 
 type RecoveryCheck<'a> = dyn Fn(&NativeStore) -> Result<()> + 'a;
 
+/// A SAC file on disk that one process writes. Publications are durable: after
+/// a crash, the file holds the last one that completed.
 pub struct NativeStore {
     #[cfg(unix)]
     free_frames: Option<maintenance::FreeFrames>,
     #[cfg(unix)]
     reader_lease: Option<leases::Lease>,
+    // The locks of `file`, from their first use. Pins share them.
+    #[cfg(unix)]
+    domain: std::sync::OnceLock<Arc<leases::Domain>>,
     reused_unpublished: bool,
     file: Mutex<File>,
     append_buffer: Mutex<AppendBuffer>,
@@ -52,9 +64,13 @@ pub struct NativeStore {
     writable: bool,
     poisoned: bool,
     pending: Option<tempfile::TempPath>,
-    // Persistent destination-domain fence survives inode replacement. The
+    // The right to create the file under its name, or on Windows to replace it.
+    // A store that opened an existing file needs only its lock. The
     // data-file lock additionally excludes writers through hard-link aliases.
-    fence: Option<File>,
+    // It is shared with work that can outlive this store, and ends before the
+    // fence, so a writer that gets the fence does not find the file locked.
+    data_lock: Option<Arc<WriterLock>>,
+    fence: Option<Fence>,
     recent: DiskRefs,
     cache: Arc<CacheLock>,
     // This writer's most recent payload appends; see `FreshAppends`.
@@ -92,13 +108,18 @@ pub struct NativeStore {
 /// by reading and authenticating the file. Counts accumulate from open.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WriterReadStatistics {
+    /// Reads that a copy of a recent object answered.
     pub copy_hits: u64,
+    /// Reads that the shared cache answered.
     pub cache_hits: u64,
+    /// Reads that went to the file.
     pub file_reads: u64,
     /// Payload appends copied, copies the budget evicted, and appends not
     /// copied (over 64 KiB or the whole budget).
     pub copies_kept: u64,
+    /// Copies that made room for newer ones.
     pub copies_evicted: u64,
+    /// Objects that were too large to copy.
     pub copies_skipped: u64,
     /// Resident bytes the copies are charged now.
     pub copy_bytes: u64,
@@ -246,19 +267,94 @@ fn options(writable: bool) -> OpenOptions {
     o.read(true).write(writable);
     o
 }
-fn lock_error(error: std::fs::TryLockError) -> Error {
-    match error {
-        std::fs::TryLockError::WouldBlock => Error::Busy,
-        std::fs::TryLockError::Error(error) => error.into(),
+/// Where the lock file of a destination lies.
+#[cfg(any(unix, windows))]
+fn fence_path(parent: &Path, name: &std::ffi::OsStr) -> PathBuf {
+    #[cfg(unix)]
+    {
+        parent.join(format!(
+            ".sac1-publication-{}.lock",
+            blake3::hash(name.as_encoded_bytes()).to_hex()
+        ))
+    }
+    #[cfg(windows)]
+    windows::fence_path(parent, name)
+}
+/// The right to publish under a name that has no file yet, which could be locked
+/// itself. The lock file exists only for this time.
+struct Fence {
+    lock: Option<FileLock>,
+    path: PathBuf,
+}
+impl Fence {
+    /// The system locks a file, not a name. Someone can open the lock file just
+    /// before its owner removes it, and get the lock on it afterwards. Whoever
+    /// has a lock therefore checks that the file still has the name.
+    #[cfg(any(unix, windows))]
+    fn take(path: PathBuf, open: impl Fn() -> Result<File>) -> Result<Self> {
+        for _ in 0..1024 {
+            let lock = FileLock::exclusive(open()?)?;
+            let fence = Self {
+                lock: Some(lock),
+                path: path.clone(),
+            };
+            if fence.has_name()? {
+                return Ok(fence);
+            }
+        }
+        Err(Error::Busy)
+    }
+    fn has_name(&self) -> std::io::Result<bool> {
+        let Some(lock) = &self.lock else {
+            return Ok(false);
+        };
+        match same_file::Handle::from_path(&self.path) {
+            Ok(named) => Ok(named == same_file::Handle::from_file(lock.try_clone()?)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 }
-fn lock_data(file: &File) -> Result<()> {
-    #[cfg(windows)]
-    return windows::lock_data(file);
-    #[cfg(not(windows))]
-    file.try_lock().map_err(lock_error)
+impl Drop for Fence {
+    fn drop(&mut self) {
+        // The directory can have been replaced, and then the name is not ours.
+        if !self.lock.as_ref().is_some_and(FileLock::is_owned) || !self.has_name().unwrap_or(false)
+        {
+            return;
+        }
+        // Windows does not remove an open file, and neither one that another
+        // writer has opened meanwhile.
+        if cfg!(windows) {
+            self.lock = None;
+        }
+        // A file that stays is used again.
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
-fn publication_fence(path: &Path) -> Result<(PathBuf, File)> {
+/// The same path, except that nobody can lead it elsewhere through a link.
+#[cfg(unix)]
+fn destination(path: &Path) -> Result<PathBuf> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| corrupt("destination filename"))?;
+    Ok(std::fs::canonicalize(parent_directory(path))?.join(name))
+}
+/// Open an existing file for its only writer. The lock on the file is enough:
+/// whoever replaces the file has locked the new one already.
+#[cfg(unix)]
+fn open_locked(path: &Path) -> Result<(File, Arc<leases::Domain>, WriterLock)> {
+    for _ in 0..64 {
+        let file = options(true).open(path)?;
+        let domain = leases::Domain::enter(&file)?;
+        let lock = domain.writer()?;
+        // The previous writer can have replaced the file just before it closed.
+        if names_file(&file, path)? {
+            return Ok((file, domain, lock));
+        }
+    }
+    Err(Error::Busy)
+}
+fn publication_fence(path: &Path) -> Result<(PathBuf, Fence)> {
     #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
@@ -272,37 +368,43 @@ fn publication_fence(path: &Path) -> Result<(PathBuf, File)> {
         let name = path
             .file_name()
             .ok_or_else(|| corrupt("destination filename"))?;
+        let lock_file = fence_path(&parent, name);
         #[cfg(unix)]
-        let fence = {
-            let lock_name = format!(
-                ".sac1-publication-{}.lock",
-                blake3::hash(name.as_encoded_bytes()).to_hex()
-            );
-            OpenOptions::new()
+        let fence = Fence::take(lock_file.clone(), || {
+            Ok(OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create(true)
                 .truncate(false)
-                .open(parent.join(lock_name))?
-        };
+                .open(&lock_file)?)
+        })?;
         #[cfg(windows)]
         let fence = {
             windows::directory_for_sync(&parent)?;
-            windows::open_fence(&parent, name)?
+            Fence::take(lock_file, || windows::open_fence(&parent, name))?
         };
-        fence.try_lock().map_err(lock_error)?;
         Ok((parent.join(name), fence))
     }
 }
+/// Excludes other writers of a file, also of one with another name.
+#[cfg(unix)]
+type WriterLock = leases::Writer;
+#[cfg(not(unix))]
+type WriterLock = FileLock;
+
 impl NativeStore {
     /// Create an unpublished live container. The incarnation binds its physical
     /// locators and must be fresh whenever a file is replaced.
     pub fn create_live(path: impl AsRef<Path>, incarnation: [u8; 16]) -> Result<Self> {
         Self::create_policy(path.as_ref(), wire::Preamble::live(incarnation)?)
     }
+    /// Create a live file with the incarnation of a [`Header`].
+    /// [`Self::create_live`] takes it directly.
     pub fn create(path: impl AsRef<Path>, header: Header) -> Result<Self> {
         Self::create_policy(path.as_ref(), header.preamble()?)
     }
+    /// Create a sealed archive, which ends with its first publication. The
+    /// header has no effect.
     pub fn create_sealed(path: impl AsRef<Path>, _header: Header) -> Result<Self> {
         Self::create_policy(path.as_ref(), wire::Preamble::sealed())
     }
@@ -318,7 +420,12 @@ impl NativeStore {
         let (mut file, pending) = temporary.into_parts();
         #[cfg(unix)]
         platform::random_reads(&file);
-        lock_data(&file)?;
+        #[cfg(unix)]
+        let domain = leases::Domain::enter(&file)?;
+        #[cfg(unix)]
+        let data_lock = Arc::new(domain.writer()?);
+        #[cfg(not(unix))]
+        let data_lock = Arc::new(FileLock::data(file.try_clone()?)?);
         let first = preamble.first_record_offset();
         let mut bootstrap = vec![0; first as usize];
         bootstrap[..128].copy_from_slice(&preamble.encode());
@@ -328,6 +435,8 @@ impl NativeStore {
             free_frames: None,
             #[cfg(unix)]
             reader_lease: None,
+            #[cfg(unix)]
+            domain: domain.into(),
             reused_unpublished: false,
             file: Mutex::new(file),
             append_buffer: Mutex::new(AppendBuffer::default()),
@@ -338,6 +447,7 @@ impl NativeStore {
             writable: true,
             poisoned: false,
             pending: Some(pending),
+            data_lock: Some(data_lock),
             fence: Some(fence),
             recent: DiskRefs::new()?,
             cache: new_cache(),
@@ -365,8 +475,13 @@ impl NativeStore {
             compaction_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
+    /// Open a file. One process at a time can open a live file for writing.
     pub fn open(path: impl AsRef<Path>, writable: bool) -> Result<Self> {
-        Self::open_with_recovery_check(path.as_ref(), writable, None)
+        let path = path.as_ref();
+        after_maintenance(
+            || Self::open_with_recovery_check(path, writable, None),
+            || Ok(Some(options(true).open(path)?)),
+        )
     }
     /// Open for writing, recovering a damaged publication slot or an
     /// uncommitted suffix once `check` accepts the store that the intact slot
@@ -387,43 +502,41 @@ impl NativeStore {
         writable: bool,
         recovery_check: Option<&RecoveryCheck<'_>>,
     ) -> Result<Self> {
-        let (path, fence) = if writable {
-            let (p, f) = publication_fence(path)?;
-            (p, Some(f))
+        #[cfg(unix)]
+        let (path, fence, mut file, domain, data_lock) = if writable {
+            let path = destination(path)?;
+            let (file, domain, lock) = open_locked(&path)?;
+            (path, None, file, domain.into(), Some(Arc::new(lock)))
         } else {
-            (path.to_path_buf(), None)
+            let file = options(false).open(path)?;
+            let domain = std::sync::OnceLock::new();
+            (path.to_path_buf(), None, file, domain, None)
         };
-        let mut file = options(writable).open(&path)?;
         #[cfg(unix)]
         platform::random_reads(&file);
-        if writable {
-            lock_data(&file)?;
+        #[cfg(not(unix))]
+        let (path, fence, file, data_lock) = if writable {
+            let (path, fence) = publication_fence(path)?;
+            let file = options(true).open(&path)?;
+            let lock = FileLock::data(file.try_clone()?)?;
             verify_file_path(&file, &path)?;
-        }
+            (path, Some(fence), file, Some(Arc::new(lock)))
+        } else {
+            let file = options(false).open(path)?;
+            (path.to_path_buf(), None, file, None)
+        };
         let directory = if writable {
             destination_directory(&path)?
         } else {
             None
         };
         #[cfg(unix)]
-        if writable {
-            maintenance::recover(&mut file)?;
+        if let Some(domain) = domain.get().filter(|_| writable) {
+            earlier::check_journal(&file)?;
+            maintenance::recover(&mut file, domain)?;
         }
         #[cfg(unix)]
-        let admission = {
-            let mut header = [0; 128];
-            read_at(&file, &mut header, 0)?;
-            if header[8] == 1 {
-                let dir = leases::domain(&file)?;
-                let gate = leases::gate(&dir, false)?;
-                if leases::pending(&dir) {
-                    return Err(Error::RecoveryRequired);
-                }
-                Some(gate)
-            } else {
-                None
-            }
-        };
+        let admission = admission(&file, &domain)?;
         let io = Arc::new(PhysicalCounters::default());
         let reader = admit_file(&file, &io)?;
         if writable && reader.header.policy != wire::LocatorPolicy::Live {
@@ -433,12 +546,19 @@ impl NativeStore {
             return Err(Error::RecoveryRequired);
         }
         let end = reader.committed_end();
-        let has_suffix = file.metadata()?.len() != end;
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut has_suffix = file.metadata()?.len() != end;
+        #[cfg(unix)]
+        if writable && has_suffix && journal::discard_unused(&mut file, end)? {
+            has_suffix = file.metadata()?.len() != end;
+        }
         let mut store = Self {
             #[cfg(unix)]
             free_frames: None,
             #[cfg(unix)]
             reader_lease: None,
+            #[cfg(unix)]
+            domain,
             reused_unpublished: false,
             file: Mutex::new(file),
             append_buffer: Mutex::new(AppendBuffer::default()),
@@ -449,6 +569,7 @@ impl NativeStore {
             writable,
             poisoned: false,
             pending: None,
+            data_lock,
             fence,
             recent: DiskRefs::new()?,
             cache: new_cache(),
@@ -478,10 +599,8 @@ impl NativeStore {
         #[cfg(unix)]
         {
             if !writable && store.reader.header.policy == wire::LocatorPolicy::Live {
-                store.reader_lease = Some(leases::Lease::register(
-                    store.file.get_mut().unwrap(),
-                    &store.reader,
-                )?);
+                store.reader_lease =
+                    Some(leases::Lease::register(&store.domain()?, &store.reader)?);
             }
             drop(admission);
         }
@@ -510,6 +629,7 @@ impl NativeStore {
         }
         Ok(store)
     }
+    /// Fail if the path no longer names the file that this store has open.
     pub fn verify_current_path(&self) -> Result<()> {
         if self.pending.is_some() {
             if self.path.try_exists()? {
@@ -545,14 +665,7 @@ impl NativeStore {
                 return Ok(false);
             }
             #[cfg(unix)]
-            let admission = {
-                let dir = leases::domain(file)?;
-                let gate = leases::gate(&dir, false)?;
-                if leases::pending(&dir) {
-                    return Err(Error::RecoveryRequired);
-                }
-                Some(gate)
-            };
+            let admission = admission(file, &self.domain)?;
             let new_reader = admit_file(file, &self.io)?;
             if new_reader.header != self.reader.header {
                 return Err(corrupt("live preamble changed during in-place refresh"));
@@ -569,10 +682,8 @@ impl NativeStore {
                 if let Some(lease) = &mut self.reader_lease {
                     lease.refresh(&self.reader)?;
                 } else {
-                    self.reader_lease = Some(leases::Lease::register(
-                        self.file.get_mut().unwrap(),
-                        &self.reader,
-                    )?);
+                    self.reader_lease =
+                        Some(leases::Lease::register(&self.domain()?, &self.reader)?);
                 }
                 drop(admission);
             }
@@ -586,20 +697,9 @@ impl NativeStore {
         #[cfg(unix)]
         platform::random_reads(&new_file);
         #[cfg(unix)]
-        let admission = {
-            let mut header = [0; 128];
-            read_at(&new_file, &mut header, 0)?;
-            if header[8] == 1 {
-                let dir = leases::domain(&new_file)?;
-                let gate = leases::gate(&dir, false)?;
-                if leases::pending(&dir) {
-                    return Err(Error::RecoveryRequired);
-                }
-                Some(gate)
-            } else {
-                None
-            }
-        };
+        let new_domain = std::sync::OnceLock::new();
+        #[cfg(unix)]
+        let admission = admission(&new_file, &new_domain)?;
         let new_reader = admit_file(&new_file, &self.io)?;
         self.end = new_reader.committed_end();
         self.reader = new_reader;
@@ -609,11 +709,9 @@ impl NativeStore {
         self.node = std::sync::OnceLock::new();
         #[cfg(unix)]
         {
+            self.domain = new_domain;
             self.reader_lease = if self.reader.header.policy == wire::LocatorPolicy::Live {
-                Some(leases::Lease::register(
-                    self.file.get_mut().unwrap(),
-                    &self.reader,
-                )?)
+                Some(leases::Lease::register(&self.domain()?, &self.reader)?)
             } else {
                 None
             };
@@ -686,6 +784,7 @@ impl NativeStore {
         }
         self.verify_current_path()
     }
+    /// The damaged file that an explicit recovery put aside.
     pub fn preserved_recovery_input(&self) -> Option<&Path> {
         self.recovery_preserved.as_deref()
     }
@@ -693,6 +792,7 @@ impl NativeStore {
     pub fn last_compaction_attempt_statistics(&self) -> Option<&CompactionStatistics> {
         self.last_compaction_attempt_statistics.as_ref()
     }
+    /// The latest attempt to finish a compaction, also if it failed.
     pub fn last_compaction_statistics(&self) -> Option<&CompactionStatistics> {
         self.last_compaction_statistics.as_ref()
     }
@@ -734,15 +834,19 @@ impl NativeStore {
             super::resources::LiveMap::new(self)
         }
     }
+    /// The current publication.
     pub fn root(&self) -> Option<Publication> {
         self.reader.publication
     }
+    /// The structure of the file at the current publication.
     pub fn reader(&self) -> &Reader {
         &self.reader
     }
+    /// Length of the file, with objects that are not published yet.
     pub fn file_len(&self) -> u64 {
         self.end
     }
+    /// Memory for decoded objects. Readers of this store share it.
     pub fn set_decoded_cache_budget(&self, bytes: usize) {
         self.cache.lock().unwrap().set_budget(bytes);
     }
@@ -782,18 +886,24 @@ impl NativeStore {
         let resident = self.recent.0.resident_limit();
         self.recent = DiskRefs::with_budget(resident, budget);
     }
+    /// What the cache of decoded objects holds.
     pub fn cache_usage(&self) -> CacheUsage {
         self.cache.lock().unwrap().usage()
     }
+    /// File reads so far.
     pub fn physical_statistics(&self) -> PhysicalReadStatistics {
         self.io.snapshot()
     }
+    /// Publications and their flushes so far.
     pub fn publication_statistics(&self) -> PublicationStatistics {
         *self.io.publications.lock().unwrap()
     }
+    /// Bytes that were written after the current publication.
     pub fn unpublished_append_bytes(&self) -> u64 {
         self.end.saturating_sub(self.reader.committed_end())
     }
+    /// Make the next publication fail at one point, for tests of an
+    /// application's recovery.
     pub fn inject_publication_fault_once(&mut self, fault: PublicationFault) {
         self.publication_fault = Some(fault);
     }
@@ -806,6 +916,7 @@ impl NativeStore {
         self.control_roots = roots.to_vec();
         Ok(())
     }
+    /// Longest file that writes may produce.
     pub fn set_file_byte_limit(&mut self, max_bytes: u64) -> Result<()> {
         if self.end > max_bytes {
             return Err(Error::Limit("native file bytes"));
@@ -813,12 +924,15 @@ impl NativeStore {
         self.max_file_bytes = max_bytes;
         Ok(())
     }
+    /// Temporary disk space in use.
     pub fn temporary_bytes(&self) -> Result<u64> {
         Ok(self.recent.0.budget.used())
     }
+    /// Temporary disk space and its reads and writes.
     pub fn temporary_statistics(&self) -> TemporaryIoStatistics {
         self.recent.0.budget.statistics()
     }
+    /// Temporary disk space that this store may use.
     pub fn set_temporary_disk_budget(&mut self, max_bytes: u64) -> Result<()> {
         self.recent.0.budget.set_limit(max_bytes)
     }
@@ -850,20 +964,22 @@ impl NativeStore {
             temporary::Budget::statistics,
         )
     }
+    /// Where this writer stored an object, if it remembers.
     pub fn appended_reference(&self, hash: ObjectHash) -> Result<Option<ObjectRef>> {
         self.recent.get(hash)
     }
+    /// Check every stored object that the publication reaches, within the
+    /// default limits.
     pub fn validate(&self) -> Result<ValidationReport> {
         self.validate_with_limits(&resources::Limits::default())
     }
+    /// Check every stored object that the publication reaches. Core
+    /// relationships need `ArchiveReader::verify_commit` as well.
     pub fn validate_with_limits(&self, limits: &resources::Limits) -> Result<ValidationReport> {
         flush_append(&self.file, &self.append_buffer)?;
         #[cfg(unix)]
         let _gate = if self.reader.header.policy == wire::LocatorPolicy::Live {
-            Some(leases::gate(
-                &leases::domain(&self.file.lock().unwrap())?,
-                false,
-            )?)
+            Some(self.domain()?.gate(false)?)
         } else {
             None
         };
@@ -871,6 +987,22 @@ impl NativeStore {
         let file = self.file.lock().unwrap().try_clone()?;
         validate_physical_closure(&file, &self.reader, &self.io, limits)
     }
+    #[cfg(unix)]
+    fn domain(&self) -> Result<Arc<leases::Domain>> {
+        if let Some(domain) = self.domain.get() {
+            return Ok(domain.clone());
+        }
+        let entered = leases::Domain::enter(&self.file.lock().unwrap())?;
+        Ok(self.domain.get_or_init(|| entered).clone())
+    }
+    /// The domain that readers of this store register in, if they have to.
+    #[cfg(unix)]
+    fn live_domain(&self) -> Result<Option<Arc<leases::Domain>>> {
+        (self.reader.header.policy == wire::LocatorPolicy::Live)
+            .then(|| self.domain())
+            .transpose()
+    }
+    /// A reader that keeps the current publication, whatever is written later.
     pub fn pin(&self) -> Result<NativeReader> {
         flush_append(&self.file, &self.append_buffer)?;
         let file = if let Some(pending) = &self.pending {
@@ -884,6 +1016,8 @@ impl NativeStore {
             return Err(corrupt("path changed while pinning"));
         }
         NativeReader::from_pinned(
+            #[cfg(unix)]
+            self.live_domain()?,
             file,
             self.reader.clone(),
             self.cache.clone(),
@@ -892,6 +1026,7 @@ impl NativeStore {
             self.io.clone(),
         )
     }
+    /// Publish a snapshot, and pin it in the same step.
     pub fn publish_pinned(&mut self, snapshot: ObjectRef) -> Result<(Publication, NativeReader)> {
         let mut pin = self.pin()?;
         let p = self.publish(snapshot)?;
@@ -902,6 +1037,7 @@ impl NativeStore {
         }
         Ok((p, pin))
     }
+    /// Publish a commit, and pin it in the same step.
     pub fn publish_commit_pinned(
         &mut self,
         commit: ObjectRef,
@@ -915,6 +1051,7 @@ impl NativeStore {
         }
         Ok((p, pin))
     }
+    /// Publish a snapshot durably. After a failure, open the store again.
     pub fn publish(&mut self, snapshot: ObjectRef) -> Result<Publication> {
         let result = self.publish_snapshot_inner(snapshot);
         if result.is_err() {
@@ -940,6 +1077,7 @@ impl NativeStore {
         )?;
         self.publish_commit(commit)
     }
+    /// Publish a commit that is stored already, durably.
     pub fn publish_commit(&mut self, commit: ObjectRef) -> Result<Publication> {
         let result = self.publish_commit_inner(commit);
         if result.is_ok() {
@@ -1201,6 +1339,8 @@ impl NativeStore {
                 .ok_or_else(|| corrupt("sealed staging ownership"))?,
         )?;
         let source = NativeReader::from_pinned(
+            #[cfg(unix)]
+            None,
             source_file,
             Reader::from_parts(self.reader.header, None, self.end, Vec::new()),
             self.cache.clone(),
@@ -1216,9 +1356,18 @@ impl NativeStore {
         #[cfg(unix)]
         platform::random_reads(&file);
         file.write_all(&self.reader.header.encode())?;
-        lock_data(&file)?;
+        #[cfg(unix)]
+        let data_lock = {
+            let domain = leases::Domain::enter(&file)?;
+            let lock = Arc::new(domain.writer()?);
+            self.domain = domain.into();
+            lock
+        };
+        #[cfg(not(unix))]
+        let data_lock = Arc::new(FileLock::data(file.try_clone()?)?);
         _source_extent = self.temporary_extent.replace(replacement_extent);
         self.file = Mutex::new(file);
+        self.data_lock = Some(data_lock);
         self.append_buffer.get_mut().unwrap().extent = AppendExtent::default();
         self.node = std::sync::OnceLock::new();
         self.pending = Some(pending);
@@ -1430,12 +1579,10 @@ impl NativeStore {
         };
         #[cfg(unix)]
         if kind == 7
-            && let Some(offset) = self
-                .free_frames
-                .as_mut()
-                .map(|free| free.take(frame.len() as u32))
-                .transpose()?
-                .flatten()
+            && let Some(free) = &mut self.free_frames
+            && let Some(domain) = self.domain.get()
+            && let Some(gate) = maintenance::reuse_gate(domain)?
+            && let Some(offset) = free.take(frame.len() as u32)?
         {
             let reference = ObjectRef {
                 hash,
@@ -1444,7 +1591,7 @@ impl NativeStore {
                     length: frame.len() as u32,
                 },
             };
-            maintenance::reuse(self.file.get_mut().unwrap(), offset, frame)
+            maintenance::reuse(self.file.get_mut().unwrap(), &gate, offset, frame)
                 .inspect_err(|_| self.poisoned = true)?;
             self.reused_unpublished = true;
             self.file_identity = next_file_identity();
@@ -1551,6 +1698,8 @@ impl NativeStore {
     fn fresh_object(&self, reference: ObjectRef) -> Option<&Arc<CanonicalObject>> {
         self.fresh.get(self.file_identity, reference)
     }
+    /// Where this store holds an object of `source`, if it can tell without
+    /// reading the object.
     pub fn rehint(&self, source: &NativeReader, reference: ObjectRef) -> Result<Option<ObjectRef>> {
         rehint_to(self, self.file_identity, self.end, source, reference)
     }
@@ -1671,6 +1820,65 @@ impl ObjectStore for NativeStore {
             prepared: None,
         })
     }
+    fn visit_verified_encoded(
+        &self,
+        reference: ObjectRef,
+        visitor: &mut dyn FnMut(VerifiedObjectView<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let end = self.physical_read_scope().unwrap().end;
+        let first = self.reader.first_record_offset();
+        wire::validate_address(reference.address, first, end)?;
+        if let Some((object, compressed)) = self.fresh.get_encoded(self.file_identity, reference) {
+            self.fresh.note_copy_hit();
+            let encoded = compressed.as_deref().map(|bytes| super::EncodedPayload {
+                codec: 1,
+                bytes: bytes.as_slice(),
+            });
+            return visitor(VerifiedObjectView {
+                hash: reference.hash,
+                object: ObjectView::from(object.as_ref()),
+                encoded,
+            });
+        }
+        let disk_end = self.readable_frame_end(reference, end)?;
+        let length = reference.address.length as usize;
+        let mut read = self.cache.lock().unwrap().take_borrowed();
+        let result = (|| {
+            read.frame.resize(length, 0);
+            {
+                let file = self.file.lock().unwrap();
+                counted_read_at(
+                    &file,
+                    &mut read.frame,
+                    reference.address.offset,
+                    &self.io,
+                    ReadClass::Object,
+                )?;
+            }
+            let frame = read
+                .decoder
+                .decode(reference, &read.frame, first, disk_end)?;
+            read.children.clear();
+            read.children
+                .extend((0..frame.child_count()).map(|index| frame.child(index).unwrap()));
+            let enc_len = u32::from_le_bytes(read.frame[8..12].try_into().unwrap()) as usize;
+            visitor(VerifiedObjectView {
+                hash: reference.hash,
+                object: ObjectView {
+                    kind: frame.kind,
+                    version: frame.version,
+                    bytes: frame.body,
+                    children: &read.children,
+                },
+                encoded: Some(super::EncodedPayload {
+                    codec: read.frame[4],
+                    bytes: &read.frame[wire::FRAME..wire::FRAME + enc_len],
+                }),
+            })
+        })();
+        self.cache.lock().unwrap().return_borrowed(read);
+        result
+    }
     fn put(
         &mut self,
         kind: u16,
@@ -1684,6 +1892,7 @@ impl ObjectStore for NativeStore {
             bytes,
             children,
             None,
+            (0, 0),
             None,
             StoredPayload::Encode,
             true,
@@ -1905,6 +2114,7 @@ impl ObjectStore for NativeStore {
             bytes,
             children,
             None,
+            (0, 0),
             None,
             StoredPayload::Encode,
             false,
@@ -1938,6 +2148,7 @@ impl ObjectStore for NativeStore {
             &object.bytes,
             children,
             None,
+            (0, 0),
             Some(source.hash()),
             stored,
             true,
@@ -1956,6 +2167,7 @@ impl ObjectStore for NativeStore {
             object.bytes,
             children,
             None,
+            (0, 0),
             Some(source.hash()),
             StoredPayload::Encode,
             true,
@@ -2031,10 +2243,35 @@ impl ObjectStore for NativeStore {
             self.reader.first_record_offset(),
             source.readable_end,
         )?;
+        // Most persistent-tree page rewrites preserve nearly all child edges in
+        // identical prefix/suffix positions. Match those in O(N) without sorting
+        // the full child list; sort only the narrow remaining middle slice.
+        let old_children = source.object.children.as_slice();
+        let common_prefix = children
+            .iter()
+            .zip(old_children.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let max_suffix = (children.len() - common_prefix).min(old_children.len() - common_prefix);
+        let common_suffix = children[children.len() - max_suffix..]
+            .iter()
+            .rev()
+            .zip(old_children[old_children.len() - max_suffix..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let dirty_new_end = children.len() - common_suffix;
+        let dirty_old_end = old_children.len() - common_suffix;
         self.rewrite_edges.clear();
-        self.rewrite_edges
-            .extend_from_slice(&source.object.children);
-        self.rewrite_edges.sort_unstable();
+        if common_prefix < dirty_new_end && common_prefix < dirty_old_end {
+            self.rewrite_edges
+                .extend_from_slice(&old_children[common_prefix..dirty_old_end]);
+            self.rewrite_edges.sort_unstable();
+        }
+        let is_inherited = |index: usize, child: &ObjectRef, edges: &[ObjectRef]| -> bool {
+            index < common_prefix
+                || index >= dirty_new_end
+                || (!edges.is_empty() && edges.binary_search(child).is_ok())
+        };
         if source.staged_layout.is_some() {
             // Cached children need no waiver. Select the strict path before
             // any parent re-read when its remaining exact inherited edges do
@@ -2042,11 +2279,12 @@ impl ObjectStore for NativeStore {
             let mut cache = self.cache.lock().unwrap();
             let unverified_bytes: u64 = children
                 .iter()
-                .filter(|child| {
-                    self.rewrite_edges.binary_search(child).is_ok()
+                .enumerate()
+                .filter(|(index, child)| {
+                    is_inherited(*index, child, &self.rewrite_edges)
                         && !cache.admits_child(self.file_identity, **child)
                 })
-                .map(|child| u64::from(child.address.length))
+                .map(|(_, child)| u64::from(child.address.length))
                 .sum();
             drop(cache);
             if unverified_bytes <= u64::from(source.parent.address.length) * 2 {
@@ -2056,6 +2294,7 @@ impl ObjectStore for NativeStore {
                     bytes,
                     children,
                     None,
+                    (0, 0),
                     None,
                     StoredPayload::Encode,
                     true,
@@ -2092,6 +2331,7 @@ impl ObjectStore for NativeStore {
             bytes,
             children,
             Some(source),
+            (common_prefix, common_suffix),
             None,
             StoredPayload::Encode,
             true,
@@ -2232,6 +2472,7 @@ impl NativeStore {
         )
     }
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn put_checked_edges(
         &mut self,
         kind: u16,
@@ -2239,6 +2480,7 @@ impl NativeStore {
         bytes: &[u8],
         children: &[ObjectRef],
         source: Option<&RewriteSource>,
+        rewrite_unchanged: (usize, usize),
         authenticated_hash: Option<ObjectHash>,
         stored: StoredPayload<'_>,
         retain_payload: bool,
@@ -2271,7 +2513,12 @@ impl NativeStore {
                 checked[slot] = index;
                 wire::validate_address(child.address, self.reader.first_record_offset(), self.end)?;
                 // Inherited exact edges never enter the authentication cache.
-                if source.is_some() && self.rewrite_edges.binary_search(child).is_ok() {
+                if source.is_some()
+                    && (index < rewrite_unchanged.0
+                        || index >= children.len() - rewrite_unchanged.1
+                        || (!self.rewrite_edges.is_empty()
+                            && self.rewrite_edges.binary_search(child).is_ok()))
+                {
                     continue;
                 }
                 // The append index has only the frames that this writer wrote
@@ -2307,8 +2554,14 @@ impl NativeStore {
             return Ok(source.parent);
         }
         let hash = authenticated_hash.unwrap_or_else(|| {
-            self.encoder
-                .prepare_hash(kind, version, bytes, children, self.compression_level)
+            self.encoder.prepare_hash_rewritten(
+                kind,
+                version,
+                bytes,
+                children,
+                self.compression_level,
+                source.is_some(),
+            )
         });
         if let Some(reference) = self
             .root()
@@ -2362,8 +2615,66 @@ impl NativeStore {
     }
 }
 
+/// Open a file, after completing a change in place that a crash has interrupted.
+/// The change was decided and is durable, so this alters nothing that a reader
+/// could see. If it is impossible, for example because the file is read-only,
+/// the result is that of `open`.
+fn after_maintenance<T>(
+    open: impl Fn() -> Result<T>,
+    writable: impl Fn() -> Result<Option<File>>,
+) -> Result<T> {
+    let result = open();
+    #[cfg(unix)]
+    if matches!(result, Err(Error::RecoveryRequired))
+        && complete_maintenance(writable()).unwrap_or(false)
+    {
+        return open();
+    }
+    let _ = writable;
+    result
+}
+#[cfg(unix)]
+fn complete_maintenance(file: Result<Option<File>>) -> Result<bool> {
+    let Some(mut file) = file? else {
+        return Ok(false);
+    };
+    if !maintenance::is_interrupted(&file)? {
+        return Ok(false);
+    }
+    let domain = leases::Domain::enter(&file)?;
+    let _writer = domain.writer()?;
+    maintenance::recover(&mut file, &domain)
+}
+#[cfg(unix)]
+fn is_live(file: &File) -> Result<bool> {
+    let mut header = [0; wire::PREAMBLE_SIZE];
+    read_at(file, &mut header, 0)?;
+    Ok(header[8] == 1)
+}
+/// Keep same-file maintenance out while a live file is admitted.
+#[cfg(unix)]
+fn admission(
+    file: &File,
+    domain: &std::sync::OnceLock<Arc<leases::Domain>>,
+) -> Result<Option<leases::Gate>> {
+    if !is_live(file)? {
+        return Ok(None);
+    }
+    if domain.get().is_none() {
+        let _ = domain.set(leases::Domain::enter(file)?);
+    }
+    let domain = domain.get().unwrap();
+    let gate = domain.gate(false)?;
+    if maintenance::is_interrupted(file)? {
+        return Err(Error::RecoveryRequired);
+    }
+    earlier::check_journal(file)?;
+    Ok(Some(gate))
+}
 impl NativeReader {
+    /// `domain` is where a reader of a live file registers.
     fn from_pinned(
+        #[cfg(unix)] domain: Option<Arc<leases::Domain>>,
         file: File,
         reader: Reader,
         cache: Arc<CacheLock>,
@@ -2374,10 +2685,14 @@ impl NativeReader {
         #[cfg(unix)]
         platform::random_reads(&file);
         #[cfg(unix)]
-        let lease = if reader.header.policy == wire::LocatorPolicy::Live {
-            Some(leases::Lease::register(&file, &reader)?)
-        } else {
-            None
+        let lease = match (reader.header.policy, domain) {
+            (wire::LocatorPolicy::Live, Some(domain)) => {
+                Some(leases::Lease::register(&domain, &reader)?)
+            }
+            (wire::LocatorPolicy::Live, None) => {
+                return Err(corrupt("live reader without a reader domain"));
+            }
+            _ => None,
         };
         let metadata_charge = std::mem::size_of::<Self>()
             + reader
@@ -2406,29 +2721,31 @@ impl NativeReader {
             io,
         })
     }
-    /// Open an independent descriptor. On Unix, live roots register with the
-    /// same-file maintenance domain for the lifetime of this reader.
+    /// Pin the current publication of an open file. On Unix, a reader of a live
+    /// file opens it once more, because it registers with a lock that no other
+    /// copy of the descriptor may own.
     pub fn open_file(file: File) -> Result<Self> {
+        #[cfg(unix)]
+        if is_live(&file)? {
+            return after_maintenance(
+                || Self::open_own(leases::own_description(file.try_clone()?)?),
+                || leases::reopen(&file, true),
+            );
+        }
+        Self::open_own(file)
+    }
+    fn open_own(file: File) -> Result<Self> {
         #[cfg(unix)]
         platform::random_reads(&file);
         #[cfg(unix)]
-        let _gate = {
-            let mut header = [0; 128];
-            read_at(&file, &mut header, 0)?;
-            if header[8] == 1 {
-                let dir = leases::domain(&file)?;
-                let gate = leases::gate(&dir, false)?;
-                if leases::pending(&dir) {
-                    return Err(Error::RecoveryRequired);
-                }
-                Some(gate)
-            } else {
-                None
-            }
-        };
+        let domain = std::sync::OnceLock::new();
+        #[cfg(unix)]
+        let _gate = admission(&file, &domain)?;
         let io = Arc::new(PhysicalCounters::default());
         let reader = admit_file(&file, &io)?;
         Self::from_pinned(
+            #[cfg(unix)]
+            domain.into_inner(),
             file,
             reader,
             new_cache(),
@@ -2437,8 +2754,14 @@ impl NativeReader {
             io,
         )
     }
+    /// Pin the current publication of a file. Later publications do not affect
+    /// this reader, and maintenance keeps what it needs.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_file(options(false).open(path)?)
+        let path = path.as_ref();
+        after_maintenance(
+            || Self::open_own(options(false).open(path)?),
+            || Ok(Some(options(true).open(path)?)),
+        )
     }
     /// Whether two pins refer to the same open file, including independently
     /// opened descriptors and hard links. A byte-for-byte file copy is distinct.
@@ -2449,18 +2772,23 @@ impl NativeReader {
         Ok(same_file::Handle::from_file(self.file.try_clone()?)?
             == same_file::Handle::from_file(other.file.try_clone()?)?)
     }
+    /// The structure of the file at the pinned publication.
     pub fn reader(&self) -> &Reader {
         &self.reader
     }
+    /// The pinned publication.
     pub fn root(&self) -> Option<Publication> {
         self.reader.publication
     }
+    /// File reads so far. Handles from one store share the count.
     pub fn physical_statistics(&self) -> PhysicalReadStatistics {
         self.io.snapshot()
     }
+    /// Publications of the store that this reader comes from.
     pub fn publication_statistics(&self) -> PublicationStatistics {
         *self.io.publications.lock().unwrap()
     }
+    /// Memory for decoded objects.
     pub fn set_decoded_cache_budget(&self, bytes: usize) {
         self.cache.lock().unwrap().set_budget(bytes);
     }
@@ -2469,27 +2797,34 @@ impl NativeReader {
     pub fn clear_decoded_cache(&self) {
         self.cache.lock().unwrap().clear();
     }
+    /// What the cache of decoded objects holds.
     pub fn cache_usage(&self) -> CacheUsage {
         self.cache.lock().unwrap().usage()
     }
+    /// Memory that decoded objects use now.
     pub fn decoded_cache_bytes(&self) -> usize {
         self.cache.lock().unwrap().bytes
     }
+    /// Bytes that the store has written after its publication.
     pub fn unpublished_append_bytes(&self) -> u64 {
         self.generation
             .unpublished
             .load(std::sync::atomic::Ordering::Relaxed)
     }
+    /// Check every stored object that the publication reaches, within the
+    /// default limits.
     pub fn validate(&self) -> Result<ValidationReport> {
         self.validate_with_limits(&resources::Limits::default())
     }
+    /// Check every stored object that the publication reaches. Core
+    /// relationships need `ArchiveReader::verify_commit` as well.
     pub fn validate_with_limits(&self, limits: &resources::Limits) -> Result<ValidationReport> {
         #[cfg(unix)]
-        let _gate = if self.reader.header.policy == wire::LocatorPolicy::Live {
-            Some(leases::gate(&leases::domain(&self.file)?, false)?)
-        } else {
-            None
-        };
+        let _gate = self
+            .lease
+            .as_ref()
+            .map(|lease| lease.domain().gate(false))
+            .transpose()?;
         let _cache = ValidationCacheGuard::new(self.cache.clone(), limits)?;
         validate_physical_closure(&self.file, &self.reader, &self.io, limits)
     }
@@ -2944,7 +3279,7 @@ fn parent_directory(path: &Path) -> &Path {
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
 }
-fn sync_parent(path: &Path) -> Result<()> {
+pub(crate) fn sync_parent(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         let directory = File::open(parent_directory(path))?;
@@ -2966,6 +3301,11 @@ fn sync_parent(path: &Path) -> Result<()> {
         ))
     }
 }
+/// Move a file or directory to a name that does not exist yet.
+#[cfg(windows)]
+pub(crate) fn rename_new(from: &Path, to: &Path) -> Result<()> {
+    Ok(windows::rename_new(from, to)?)
+}
 pub(crate) fn publish_link(source: &Path, destination: &Path) -> Result<()> {
     #[cfg(windows)]
     let directory = windows::directory_for_sync(parent_directory(destination))?;
@@ -2978,26 +3318,42 @@ pub(crate) fn publish_link(source: &Path, destination: &Path) -> Result<()> {
     #[cfg(not(windows))]
     sync_parent(destination)
 }
-pub(crate) fn new_incarnation() -> Result<[u8; 16]> {
+pub(crate) fn random_bytes<const N: usize>() -> Result<[u8; N]> {
     #[cfg(any(unix, windows))]
     {
-        let mut incarnation = [0; 16];
+        let mut bytes = [0u8; N];
         #[cfg(unix)]
-        let mut random = File::open("/dev/urandom")?;
-        while incarnation == [0; 16] {
-            #[cfg(unix)]
-            random.read_exact(&mut incarnation)?;
-            #[cfg(windows)]
-            getrandom::fill(&mut incarnation).map_err(std::io::Error::other)?;
+        {
+            let mut random = File::open("/dev/urandom")?;
+            random.read_exact(&mut bytes)?;
         }
-        Ok(incarnation)
+        #[cfg(windows)]
+        getrandom::fill(&mut bytes).map_err(std::io::Error::other)?;
+        Ok(bytes)
     }
     #[cfg(not(any(unix, windows)))]
     Err(Error::Unsupported(
-        "native writable host lacks an incarnation source".into(),
+        "native host lacks a cryptographic randomness source".into(),
     ))
 }
+
+pub(crate) fn new_incarnation() -> Result<[u8; 16]> {
+    loop {
+        let incarnation = random_bytes::<16>()?;
+        if incarnation != [0; 16] {
+            return Ok(incarnation);
+        }
+    }
+}
 fn verify_file_path(file: &File, path: &Path) -> Result<()> {
+    if !names_file(file, path)? {
+        return Err(corrupt(
+            "stale publication: destination names a different incarnation",
+        ));
+    }
+    Ok(())
+}
+fn names_file(file: &File, path: &Path) -> Result<bool> {
     // Check the namespace on every operation. On Unix, same-file identity is
     // exactly (device, inode), so fstat/stat avoid duplicating the retained
     // descriptor and opening/closing the pathname for each object rewrite.
@@ -3012,12 +3368,7 @@ fn verify_file_path(file: &File, path: &Path) -> Result<()> {
     #[cfg(not(unix))]
     let same =
         same_file::Handle::from_file(file.try_clone()?)? == same_file::Handle::from_path(path)?;
-    if !same {
-        return Err(corrupt(
-            "stale publication: destination names a different incarnation",
-        ));
-    }
-    Ok(())
+    Ok(same)
 }
 fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> Result<()> {
     #[cfg(unix)]
@@ -3088,10 +3439,17 @@ fn write_at(file: &mut File, buffer: &[u8], offset: u64) -> Result<()> {
     }
     Ok(())
 }
+/// A point of a publication that can be made to fail.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PublicationFault {
+    /// Flushing the new objects.
     ChunksBarrier,
-    SlotWrite { bytes: usize },
+    /// Writing the slot, after its first bytes.
+    SlotWrite {
+        /// Bytes that reach the file.
+        bytes: usize,
+    },
+    /// Flushing the slot.
     SlotSync,
 }
 fn injected_failure() -> Error {
@@ -3507,14 +3865,23 @@ fn validate_physical_closure(
     Ok(report)
 }
 
+/// Bounds on one compaction.
 #[derive(Clone, Debug)]
 pub struct CompactionBudget {
+    /// Bytes that writers may add during the copy.
     pub max_catch_up_bytes: u64,
+    /// Longest time that finishing a prepared candidate may hold the writer,
+    /// including device flushes. [`NativeStore::compact`] holds the writer from
+    /// the start and has no such limit.
     pub max_pause: Duration,
+    /// Longest time from the start of the compaction to its cutover.
     pub max_elapsed: Duration,
+    /// Temporary disk space, including the new file.
     pub max_temporary_bytes: u64,
     /// Absolute ceiling for obsolete candidate bytes retained by catch-up.
     pub max_garbage_bytes: u64,
+    /// Keep the original file if the compaction also repairs a damaged
+    /// publication.
     pub preserve_recovery_input: bool,
 }
 impl Default for CompactionBudget {
@@ -3594,27 +3961,46 @@ impl CompactionFinishCancellation<'_> {
         }
     }
 }
+/// What a compaction did.
 #[derive(Clone, Default, Debug)]
 pub struct CompactionStatistics {
+    /// Bytes of the initial copy.
     pub copied_bytes: u64,
+    /// Bytes that were copied again because writers continued.
     pub catch_up_bytes: u64,
+    /// Unused bytes in the new file.
     pub residual_garbage_bytes: u64,
+    /// Time during which writers were excluded.
     pub pause_ns: u64,
+    /// Time from the start.
     pub elapsed_ns: u64,
+    /// Temporary files of the copy.
     pub copier_temporary: TemporaryIoStatistics,
+    /// Temporary files of the validation.
     pub validation_temporary: TemporaryIoStatistics,
+    /// Temporary files that track which objects stay.
     pub retention_temporary: TemporaryIoStatistics,
+    /// Temporary files of the new file's index.
     pub target_index_temporary: TemporaryIoStatistics,
+    /// Temporary files of the requested layout.
     pub layout_temporary: TemporaryIoStatistics,
+    /// Largest temporary disk space in total.
     pub peak_aggregate_temporary_bytes: u64,
+    /// Index bytes written while catching up.
     pub catch_up_index_write_bytes: u64,
+    /// Slot bytes written while catching up.
     pub catch_up_slot_write_bytes: u64,
+    /// All bytes written while catching up.
     pub catch_up_total_write_bytes: u64,
 }
+/// What remains of the file that a compaction replaced.
 #[derive(Clone, Default, Debug)]
 pub struct CompactionCleanupStatistics {
+    /// Bytes that wait for removal.
     pub retained_inode_bytes: u64,
+    /// The file that waits for removal.
     pub recovery_path: Option<PathBuf>,
+    /// Why a removal failed.
     pub error: Option<String>,
 }
 struct PendingCompactionCleanup {
@@ -3639,6 +4025,8 @@ type CompactionProjector<'a> = dyn FnMut(
     ) -> Result<ObjectRef>
     + 'a;
 
+/// A compaction in progress. It copies while writers continue. Dropping it
+/// leaves the original file as it is.
 pub struct Compaction {
     source: NativeReader,
     source_path: PathBuf,
@@ -3681,6 +4069,8 @@ impl Drop for Compaction {
     }
 }
 impl NativeStore {
+    /// Start a compaction. Call [`Compaction::copy`], then
+    /// [`Self::finish_compaction`].
     pub fn begin_compaction(&self) -> Result<Compaction> {
         self.check_writable()?;
         self.verify_current_path()?;
@@ -3770,13 +4160,18 @@ impl NativeStore {
         }
         result
     }
+    /// Exclude writers for a moment, copy what they added, and replace the
+    /// file.
     pub fn finish_compaction(&mut self, job: Compaction) -> Result<()> {
         self.finish_compaction_pinned_cancellable(job, &|| false)
             .map(drop)
     }
+    /// Like [`Self::finish_compaction`], and pin the result.
     pub fn finish_compaction_pinned(&mut self, job: Compaction) -> Result<NativeReader> {
         self.finish_compaction_pinned_cancellable(job, &|| false)
     }
+    /// Like [`Self::finish_compaction_pinned`]. The original file stays if
+    /// `cancelled` returns true before the replacement.
     pub fn finish_compaction_pinned_cancellable(
         &mut self,
         job: Compaction,
@@ -4050,13 +4445,26 @@ impl NativeStore {
         self.last_compaction_statistics = Some(job.statistics.clone());
         Ok(pinned)
     }
+    /// Compact in one call, within the default [`CompactionBudget`] except for
+    /// its pause limit. To let writers continue during the copy, use
+    /// [`Self::begin_compaction`] and [`Self::finish_compaction`].
     pub fn compact(&mut self) -> Result<()> {
+        self.compact_within(CompactionBudget::default())
+    }
+    // No writer waits for the cutover: this call excludes them throughout. A
+    // pause limit would only discard a complete candidate on a slow device.
+    fn compact_within(&mut self, budget: CompactionBudget) -> Result<()> {
         let mut job = self.begin_compaction()?;
+        job.set_budget(CompactionBudget {
+            max_pause: budget.max_elapsed,
+            ..budget
+        })?;
         job.copy()?;
         self.finish_compaction(job)
     }
 }
 impl Compaction {
+    /// Set the bounds. Possible before the copy only.
     pub fn set_budget(&mut self, budget: CompactionBudget) -> Result<()> {
         if self.prepared {
             return Err(corrupt("compaction already prepared"));
@@ -4068,18 +4476,23 @@ impl Compaction {
         self.budget = budget;
         Ok(())
     }
+    /// Progress so far.
     pub fn statistics(&self) -> &CompactionStatistics {
         &self.statistics
     }
+    /// Temporary disk space in use.
     pub fn aggregate_temporary_bytes(&self) -> u64 {
         self.aggregate_temporary.used()
     }
+    /// Length of the new file so far.
     pub fn candidate_file_bytes(&self) -> Result<u64> {
         Ok(self.target.file.lock().unwrap().metadata()?.len())
     }
+    /// Place the named objects together. Possible before the copy only.
     pub fn set_layout(&mut self, layout: CompactionLayout) -> Result<()> {
         self.set_layout_iterator(layout.front, layout.bundles.into_iter().map(Ok))
     }
+    /// Like [`Self::set_layout`], for more bundles than fit in memory.
     pub fn set_layout_iterator(
         &mut self,
         front: Vec<ObjectHash>,
@@ -4119,9 +4532,11 @@ impl Compaction {
         self.plan_groups = groups;
         Ok(())
     }
+    /// Where the objects of the front ended up.
     pub fn layout_front_ranges(&self) -> &[ReadRequest] {
         &self.ranges.front
     }
+    /// Where each bundle ended up.
     pub fn layout_bundle_ranges(&self) -> impl Iterator<Item = Result<ReadRequest>> + '_ {
         (0..self.bundle_count).map(|i| {
             let mut row = [0; 12];
@@ -4133,6 +4548,7 @@ impl Compaction {
             })
         })
     }
+    /// Both kinds of ranges, for at most 4,096 bundles.
     pub fn layout_ranges(&self) -> Result<CompactionRanges> {
         if self.bundle_count > 4096 {
             return Err(Error::Limit("collected layout ranges"));
@@ -4142,9 +4558,11 @@ impl Compaction {
             bundles: self.layout_bundle_ranges().collect::<Result<Vec<_>>>()?,
         })
     }
+    /// Copy everything that the publication reaches. Writers can continue.
     pub fn copy(&mut self) -> Result<()> {
         self.copy_cancellable(|| false)
     }
+    /// Like [`Self::copy`], and stops when `cancelled` returns true.
     pub fn copy_cancellable(&mut self, cancelled: impl Fn() -> bool) -> Result<()> {
         let outcome = self.copy_inner_cancellable(cancelled);
         self.statistics.copier_temporary = self.copied.temporary_statistics();
@@ -4271,6 +4689,8 @@ impl Compaction {
             return Ok(());
         }
         let next_source = NativeReader::from_pinned(
+            #[cfg(unix)]
+            source.lease.as_ref().map(|lease| lease.domain().clone()),
             source.file.try_clone()?,
             source.reader.clone(),
             source.cache.clone(),

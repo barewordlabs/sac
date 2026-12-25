@@ -75,6 +75,98 @@ pub(super) fn punch(file: &File, offset: u64, length: u64) -> io::Result<()> {
     }
 }
 
+/// Whether an open file description can own locks on ranges of its file. Other
+/// systems only have locks on a whole file.
+pub(super) const RANGE_LOCKS: bool = cfg!(all(
+    any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android"
+    ),
+    target_pointer_width = "64"
+));
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RangeLock {
+    Shared,
+    Exclusive,
+    Free,
+}
+/// Lock or unlock a range, which can lie beyond the end of the file. The lock
+/// belongs to the open file description and ends with its last descriptor, so
+/// also when its process is killed. `WouldBlock` means that another description
+/// has a conflicting lock, and `Unsupported` that there are no such locks here.
+pub(super) fn lock_range(file: &File, kind: RangeLock, start: u64, length: u64) -> io::Result<()> {
+    range_call(file, false, kind, start, length).map(|_| ())
+}
+/// A part of the range that other descriptions have locked in any way, if there
+/// is one. It need not be the first.
+pub(super) fn locked_range(file: &File, start: u64, length: u64) -> io::Result<Option<(u64, u64)>> {
+    range_call(file, true, RangeLock::Exclusive, start, length)
+}
+#[cfg(all(
+    any(target_vendor = "apple", target_os = "linux", target_os = "android"),
+    target_pointer_width = "64"
+))]
+fn range_call(
+    file: &File,
+    query: bool,
+    kind: RangeLock,
+    start: u64,
+    length: u64,
+) -> io::Result<Option<(u64, u64)>> {
+    let signed = |value: u64| i64::try_from(value).map_err(|_| io::ErrorKind::InvalidInput);
+    // SAFETY: flock is plain data, for which zero is a valid value. Some systems
+    // have further fields, which must be zero.
+    let mut range: libc::flock = unsafe { std::mem::zeroed() };
+    range.l_type = match kind {
+        RangeLock::Shared => libc::F_RDLCK,
+        RangeLock::Exclusive => libc::F_WRLCK,
+        RangeLock::Free => libc::F_UNLCK,
+    } as _;
+    range.l_whence = libc::SEEK_SET as _;
+    range.l_start = signed(start)?;
+    range.l_len = signed(length)?;
+    let command = if query {
+        libc::F_OFD_GETLK
+    } else {
+        libc::F_OFD_SETLK
+    };
+    // SAFETY: file owns a live descriptor. Both commands read, and the query
+    // also writes, exactly one initialized flock during this call.
+    while unsafe { libc::fcntl(file.as_raw_fd(), command, &mut range) } != 0 {
+        let error = io::Error::last_os_error();
+        return Err(match error.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EAGAIN | libc::EACCES) => io::ErrorKind::WouldBlock.into(),
+            Some(code)
+                if [libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOSYS, libc::EINVAL]
+                    .contains(&code) =>
+            {
+                io::ErrorKind::Unsupported.into()
+            }
+            _ => error,
+        });
+    }
+    if !query || range.l_type == libc::F_UNLCK as libc::c_short {
+        return Ok(None);
+    }
+    let unsigned = |value: i64| u64::try_from(value).map_err(|_| io::ErrorKind::InvalidData);
+    let first = unsigned(range.l_start)?;
+    let end = match unsigned(range.l_len)? {
+        // This lock has no end.
+        0 => u64::MAX,
+        length => first.saturating_add(length),
+    };
+    Ok(Some((first, end - first)))
+}
+#[cfg(not(all(
+    any(target_vendor = "apple", target_os = "linux", target_os = "android"),
+    target_pointer_width = "64"
+)))]
+fn range_call(_: &File, _: bool, _: RangeLock, _: u64, _: u64) -> io::Result<Option<(u64, u64)>> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// A shared read/write mapping of a temporary file that one table owns. The
 /// file has no name, so no other holder can shorten it or change its bytes.
 /// Its blocks are allocated before it is mapped: a full disk is an error from

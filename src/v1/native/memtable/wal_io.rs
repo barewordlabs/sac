@@ -167,6 +167,7 @@ fn write_buffered_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[derive(Default)]
     struct Sink {
@@ -221,7 +222,7 @@ mod tests {
             .map(|i| {
                 (
                     (i as u64).to_be_bytes().into(),
-                    Some(vec![i as u8; size].into_boxed_slice()),
+                    Some(vec![i as u8; size].into()),
                 )
             })
             .collect()
@@ -266,12 +267,9 @@ mod tests {
             }
         }
         let mixed = Table::from([
-            (Box::from(&b""[..]), Some(Box::from(&b""[..]))),
-            (Box::from(&b"deleted"[..]), None),
-            (
-                Box::from(&b"large"[..]),
-                Some(vec![7; 128 * 1024].into_boxed_slice()),
-            ),
+            (Arc::from(&b""[..]), Some(Arc::from(&b""[..]))),
+            (Arc::from(&b"deleted"[..]), None),
+            (Arc::from(&b"large"[..]), Some(vec![7; 128 * 1024].into())),
         ]);
         compare(&mixed, &mut Sink::default());
     }
@@ -281,10 +279,7 @@ mod tests {
             .map(|i| {
                 let mut key = vec![0; 2047];
                 key[..8].copy_from_slice(&i.to_be_bytes());
-                (
-                    key.into_boxed_slice(),
-                    Some(vec![7; 1024].into_boxed_slice()),
-                )
+                (key.into(), Some(vec![7; 1024].into()))
             })
             .collect();
         let mut sink = Sink::default();
@@ -302,12 +297,9 @@ mod tests {
     #[test]
     fn partial_writes_and_interruptions_advance_across_every_kind_of_slice() {
         let mut batch = batch(3, 1024);
-        batch.insert(
-            Box::from(&b"small"[..]),
-            Some(vec![7; 99].into_boxed_slice()),
-        );
-        batch.insert(Box::from(&b""[..]), None);
-        batch.insert(Box::from(&b"empty"[..]), Some(Box::from(&b""[..])));
+        batch.insert(Arc::from(&b"small"[..]), Some(Arc::from([7; 99])));
+        batch.insert(Arc::from(&b""[..]), None);
+        batch.insert(Arc::from(&b"empty"[..]), Some(Arc::from(&b""[..])));
         for max_write in [1, 12, 13, 31, 63, 64, 65, 96, 127, 1024] {
             compare(
                 &batch,

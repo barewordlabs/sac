@@ -1,14 +1,20 @@
-//! Same-inode maintenance. Destructive writes use durable redo records;
-//! frames are never changed while reachable from either slot or a native pin.
+//! Same-inode maintenance. Destructive writes use durable redo records in the
+//! file itself, see [`journal`]. Frames are never changed while reachable from
+//! either slot or a native pin.
 use super::*;
+use journal::{Found, Note, Redo, Slide, Work};
 use std::os::unix::fs::MetadataExt;
 
-const PLAN_ROW: usize = 52;
-const MAX_REDO: usize = 2 * (8 * 1024 * 1024 + 16384);
+/// Most bytes that one frame can have.
+const MAX_FRAME: u64 = MAX_CHUNK_SIZE as u64 + 16384;
+/// How unused space inside a live file is reclaimed.
 #[derive(Clone, Debug)]
 pub struct ReclamationOptions {
+    /// Bounds on the work.
     pub limits: resources::Limits,
+    /// Return unused space to the filesystem, which leaves holes in the file.
     pub punch_holes: bool,
+    /// Distinct sizes of unused space that are remembered for reuse.
     pub max_free_sizes: usize,
     /// A frame can exceed this batching target, but never the SAC frame bound.
     pub journal_batch_bytes: usize,
@@ -23,18 +29,30 @@ impl Default for ReclamationOptions {
         }
     }
 }
+/// What a reclamation or an in-place compaction did.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ReclamationStatistics {
+    /// File length before.
     pub file_bytes_before: u64,
+    /// File length after.
     pub file_bytes_after: u64,
+    /// Disk space before.
     pub allocated_bytes_before: u64,
+    /// Disk space after.
     pub allocated_bytes_after: u64,
+    /// Objects that are in use.
     pub retained_frames: u64,
+    /// Objects that are not.
     pub dead_frames: u64,
+    /// Bytes returned to the filesystem.
     pub punched_bytes: u64,
+    /// Bytes that later writes can reuse.
     pub indexed_reuse_bytes: u64,
+    /// Bytes of objects that were moved.
     pub moved_bytes: u64,
+    /// Largest size of the journal that makes moves safe.
     pub journal_peak_bytes: u64,
+    /// Elapsed time.
     pub elapsed_ns: u64,
 }
 pub(super) struct FreeFrames {
@@ -76,38 +94,6 @@ impl FreeFrames {
 }
 fn allocated(f: &File) -> Result<u64> {
     Ok(f.metadata()?.blocks().saturating_mul(512))
-}
-fn checked_write(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
-    let mut f = tempfile::Builder::new()
-        .prefix(".sac-tmp-")
-        .tempfile_in(dir)?;
-    f.write_all(bytes)?;
-    f.write_all(blake3::hash(bytes).as_bytes())?;
-    durable(f.as_file())?;
-    f.persist(dir.join(name)).map_err(|e| Error::Io(e.error))?;
-    sync_parent(&dir.join(name))
-}
-fn checked_read(dir: &Path, name: &str, max: usize) -> Result<Vec<u8>> {
-    let f = File::open(dir.join(name))?;
-    let n = usize::try_from(f.metadata()?.len())
-        .map_err(|_| Error::Limit("maintenance record bytes"))?;
-    if n < 32 || n > max + 32 {
-        return Err(corrupt("maintenance record size"));
-    }
-    let mut bytes = Vec::with_capacity(n);
-    f.take(n as u64).read_to_end(&mut bytes)?;
-    if bytes.len() != n || blake3::hash(&bytes[..n - 32]).as_bytes() != &bytes[n - 32..] {
-        return Err(corrupt("maintenance record checksum"));
-    }
-    bytes.truncate(n - 32);
-    Ok(bytes)
-}
-fn remove(dir: &Path, name: &str) -> Result<()> {
-    match std::fs::remove_file(dir.join(name)) {
-        Ok(()) => sync_parent(&dir.join(name)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.into()),
-    }
 }
 fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
@@ -297,11 +283,8 @@ impl NativeStore {
             return Err(Error::Busy);
         }
         owner_private(self.file.get_mut().unwrap())?;
-        let dir = leases::domain(self.file.get_mut().unwrap())?;
-        let _gate = leases::gate(&dir, true)?;
-        if leases::pending(&dir) {
-            return Err(Error::RecoveryRequired);
-        }
+        let domain = self.domain()?;
+        let _gate = domain.gate(true)?;
         if self.end > options.limits.max_file_bytes {
             return Err(Error::Limit("maintenance file bytes"));
         }
@@ -309,7 +292,11 @@ impl NativeStore {
         self.discard_disposable_caches();
         self.encoder = wire::FrameEncoder::default();
         self.free_frames = None;
-        let (mut pins, protected) = leases::roots(&dir, 4096.min(options.limits.max_frames))?;
+        let (mut pins, protected) = leases::roots(
+            &domain,
+            &self.reader.header,
+            4096.min(options.limits.max_frames),
+        )?;
         pins.extend(selected_roots(self)?);
         self.file_identity = next_file_identity();
         let source = FrozenFile::capture(self)?;
@@ -326,6 +313,7 @@ impl NativeStore {
         }
         Ok(OnlineReclamation {
             source,
+            _writer: self.data_lock.clone(),
             options,
             roots: pins,
             protected,
@@ -338,6 +326,7 @@ impl NativeStore {
             attempted: false,
         })
     }
+    /// Let the writer use what a completed job found.
     pub fn finish_reclamation(
         &mut self,
         mut job: OnlineReclamation,
@@ -389,12 +378,10 @@ impl NativeStore {
             return Err(Error::Busy);
         }
         owner_private(self.file.get_mut().unwrap())?;
-        let dir = leases::domain(self.file.get_mut().unwrap())?;
-        let _gate = leases::gate(&dir, true)?;
-        if leases::pending(&dir) {
-            return Err(Error::RecoveryRequired);
-        }
-        let (pins, protected) = leases::roots(&dir, options.limits.max_frames)?;
+        let domain = self.domain()?;
+        let mut gate = domain.gate(true)?;
+        let (pins, protected) =
+            leases::roots(&domain, &self.reader.header, options.limits.max_frames)?;
         if !pins.is_empty() || protected != 0 {
             return Err(Error::Busy);
         }
@@ -413,19 +400,14 @@ impl NativeStore {
             &options,
             disk.clone(),
         )?;
-        // Residue after a committed transaction must never become a new redo.
-        for name in ["plan", "progress", "redo"] {
-            remove(&dir, name)?;
-        }
         let mut journal_reservation = disk.reserve(0)?;
         let mut stats = ReclamationStatistics {
             file_bytes_before: self.file_len(),
             allocated_bytes_before: allocated(self.file.get_mut().unwrap())?,
             ..Default::default()
         };
-        let mut plan = tempfile::Builder::new()
-            .prefix(".sac-tmp-")
-            .tempfile_in(&dir)?;
+        // The file grows only once it is certain that there is something to do.
+        let mut rows = std::io::BufWriter::new(tempfile::tempfile()?);
         let mut at = self.reader.first_record_offset();
         let mut dest = at;
         let mut count = 0u64;
@@ -441,14 +423,14 @@ impl NativeStore {
                     if r.address.length as u64 != span {
                         return Err(corrupt("plan physical span"));
                     }
-                    let mut row = [0; PLAN_ROW];
+                    let mut row = [0; journal::ROW];
                     row[..44].copy_from_slice(&encoded);
                     row[44..].copy_from_slice(&dest.to_le_bytes());
-                    plan.write_all(&row)?;
+                    rows.write_all(&row)?;
                     hash.update(&row);
                     count += 1;
                     maximum_span = maximum_span.max(span);
-                    journal_reservation.grow_to(count * PLAN_ROW as u64)?;
+                    journal_reservation.grow_to(count * journal::ROW as u64)?;
                     if r == root.root {
                         new_root = Some(ObjectRef {
                             hash: r.hash,
@@ -484,7 +466,7 @@ impl NativeStore {
             - 1;
         let payload_bound = (options.journal_batch_bytes as u64 + maximum_span)
             .min(dest - self.reader.first_record_offset());
-        let journal_bound = count * PLAN_ROW as u64 + 2 * (payload_bound + 48) + 4096;
+        let journal_bound = 2 * count * journal::ROW as u64 + 2 * (payload_bound + 4096) + 8192;
         journal_reservation.grow_to(journal_bound)?;
         if dest
             .checked_add(320)
@@ -492,35 +474,54 @@ impl NativeStore {
         {
             return Err(Error::Limit("maintenance output bytes"));
         }
-        durable(plan.as_file())?;
-        plan.persist(dir.join("plan"))
-            .map_err(|e| Error::Io(e.error))?;
-        sync_parent(&dir.join("plan"))?;
-        fault("plan");
-        let mut incarnation = [0; 16];
-        File::open("/dev/urandom")?.read_exact(&mut incarnation)?;
-        let new_header = wire::Preamble::live(incarnation)?;
-        let mut manifest = Vec::new();
-        manifest.extend(self.reader.header.encode());
-        manifest.extend(new_header.encode());
-        manifest.extend(spill::encode_ref(new_root.ok_or(Error::Missing)?));
-        manifest.extend(first_generation.to_le_bytes());
-        manifest.extend(count.to_le_bytes());
-        manifest.extend(dest.to_le_bytes());
-        manifest.extend(hash.finalize().as_bytes());
-        manifest.extend(self.end.to_le_bytes());
-        manifest.extend((options.journal_batch_bytes as u64).to_le_bytes());
-        checked_write(&dir, "progress", &0u64.to_le_bytes())?;
-        fault("progress-initial");
+        let mut rows = rows.into_inner().map_err(|error| error.into_error())?;
+        let file = self.file.get_mut().unwrap();
+        let slide = Slide {
+            id: journal::random()?,
+            at: journal::after(self.end)?,
+            old: self.reader.header,
+            new: wire::Preamble::live(journal::random()?)?,
+            root: new_root.ok_or(Error::Missing)?,
+            generation: first_generation,
+            rows: count,
+            rows_hash: *hash.finalize().as_bytes(),
+            end: dest,
+            original_end: self.end,
+            batch: options.journal_batch_bytes as u64,
+            capacity: payload_bound,
+        };
+        if let Err(error) = slide.write(file, &mut rows).and_then(|()| durable(file)) {
+            // Nothing refers to the journal yet. If this fails too, the next
+            // writer cuts it off.
+            let _ = file.set_len(self.end);
+            return Err(error);
+        }
+        fault("journal");
         self.poisoned = true;
-        checked_write(&dir, "manifest", &manifest)?;
-        fault("manifest");
+        let note = Note {
+            work: Work::Slide,
+            id: slide.id,
+            at: slide.at,
+            length: self.end,
+        };
+        note.write(file)?;
+        durable(file)?;
+        fault("note");
+        // Readers of earlier builds reject the file from now on. One that was
+        // faster than the note has registered by now.
+        if let Err(error) = gate.exclude_late_readers() {
+            Note::clear(file)?;
+            durable(file)?;
+            file.set_len(self.end)?;
+            self.poisoned = false;
+            return Err(error);
+        }
         stats.journal_peak_bytes = journal_bound;
         self.cache.lock().unwrap().clear();
         self.free_frames = None;
         drop(live);
         drop(journal_reservation);
-        stats.moved_bytes = resume(self.file.get_mut().unwrap(), &dir, false)?;
+        stats.moved_bytes = resume(self.file.get_mut().unwrap(), &note)?;
         self.refresh_after_maintenance()?;
         stats.file_bytes_after = self.file_len();
         stats.allocated_bytes_after = allocated(self.file.get_mut().unwrap())?;
@@ -542,6 +543,9 @@ impl NativeStore {
 /// Dropping a job is safe and discards only its optional reuse index.
 pub struct OnlineReclamation {
     source: FrozenFile,
+    // The job can punch holes after its store is dropped, so it keeps other
+    // writers out of the file for as long as it exists.
+    _writer: Option<Arc<WriterLock>>,
     options: ReclamationOptions,
     roots: Vec<ObjectRef>,
     protected: u64,
@@ -560,9 +564,12 @@ impl Drop for OnlineReclamation {
     }
 }
 impl OnlineReclamation {
+    /// Progress so far.
     pub fn statistics(&self) -> ReclamationStatistics {
         self.stats
     }
+    /// Find and return unused space. It can run in the background while the
+    /// store is written.
     pub fn reclaim(&mut self) -> Result<()> {
         if self.attempted {
             return Err(Error::Busy);
@@ -621,93 +628,114 @@ impl OnlineReclamation {
         Ok(())
     }
 }
-// Recovery is invoked before normal admission. No reader can be admitted while
-// a committed maintenance manifest or reuse redo record exists.
-pub(super) fn recover(file: &mut File) -> Result<()> {
-    let dir = leases::domain(file)?;
-    let _gate = leases::gate(&dir, true)?;
-    if leases::pending(&dir) {
-        owner_private(file)?;
+/// Whether a change of data in place is incomplete.
+pub(super) fn is_interrupted(file: &File) -> Result<bool> {
+    Ok(!matches!(Note::read(file)?, Found::Nothing))
+}
+/// Complete what a crash has interrupted. The caller is the only writer, and no
+/// reader can be admitted before this is done. Returns whether there was
+/// anything to do.
+pub(super) fn recover(file: &mut File, domain: &Arc<leases::Domain>) -> Result<bool> {
+    let found = Note::read(file)?;
+    if matches!(found, Found::Nothing) {
+        return Ok(false);
     }
-    // No active journal producer can coexist with this exclusive gate.
-    for entry in std::fs::read_dir(&dir)? {
-        let entry = entry?;
-        if entry
-            .file_name()
-            .as_encoded_bytes()
-            .starts_with(b".sac-tmp-")
-        {
-            std::fs::remove_file(entry.path())?;
-        }
-    }
-    if !dir.join("manifest").exists() {
-        for name in ["plan", "progress", "redo"] {
-            remove(&dir, name)?;
-        }
-    }
-    if dir.join("manifest").exists() {
-        resume(file, &dir, true)?;
-    }
-    if dir.join("reuse").exists() {
-        let bytes = checked_read(&dir, "reuse", MAX_REDO)?;
-        if bytes.len() < 40 {
-            return Err(corrupt("reuse record"));
-        }
-        let frame = &bytes[40..];
-        let offset = u64_at(&bytes, 32);
-        if offset < BOOTSTRAP_SIZE as u64 || wire::frame_span(frame)? != frame.len() {
-            return Err(corrupt("reuse extent"));
-        }
-        let length = file.metadata()?.len();
-        let inside = offset
-            .checked_add(frame.len() as u64)
-            .is_some_and(|n| n <= length);
-        if reuse_identity(file)?
-            .iter()
-            .any(|identity| identity[..] == bytes[..32])
-        {
-            if !inside {
-                return Err(corrupt("reuse extent"));
+    owner_private(file)?;
+    let _gate = domain.gate(true)?;
+    match found {
+        Found::Nothing => (),
+        Found::Note(note) => match note.work {
+            Work::Slide => {
+                resume(file, &note)?;
             }
-            write_at(file, frame, offset)?;
+            Work::Reuse => {
+                // If the record is not complete, the change has not started or
+                // is done already.
+                if let Some(redo) = Redo::read(file, note.at, &note.id, MAX_FRAME)? {
+                    let frame = redo.payload();
+                    if redo.begin < BOOTSTRAP_SIZE as u64
+                        || wire::frame_span(frame)? != frame.len()
+                        || redo
+                            .begin
+                            .checked_add(frame.len() as u64)
+                            .is_none_or(|end| end > note.length)
+                    {
+                        return Err(corrupt("reuse extent"));
+                    }
+                    write_at(file, frame, redo.begin)?;
+                }
+                truncate(file, &note)?;
+            }
+            Work::Truncate => truncate(file, &note)?,
+        },
+        Found::Damaged => {
+            // Trust the data only after a look at all of it.
+            let source = journal::WithoutNote(file);
+            let damaged = || corrupt("note of in-place maintenance");
+            let reader = Reader::open_at(&source).map_err(|_| damaged())?;
+            let root = reader.publication.ok_or_else(damaged)?.root;
+            let options = ReclamationOptions::default();
+            let selected = FrozenFile {
+                file: file.try_clone()?,
+                header: reader.header,
+                end: reader.committed_end(),
+            };
+            let budget = temporary::Budget::new(options.limits.max_temp_bytes);
+            mark(&selected, &[root], &options, budget).map_err(|error| match error {
+                Error::Corrupt(_) => damaged(),
+                error => error,
+            })?;
+            Note::clear(file)?;
             durable(file)?;
-        } else if inside {
-            // The record was written for another state of this inode: the
-            // file was restored or replaced under it. It is stale, and safe
-            // to drop, only when no torn write of this frame is present.
-            let mut header = [0; 56];
-            read_at(file, &mut header, offset)?;
-            if wire::frame_span(&header).ok() != Some(frame.len()) {
-                return Err(corrupt("reuse file identity"));
-            }
         }
-        remove(&dir, "reuse")?;
     }
+    Ok(true)
+}
+/// Cut the journal off, and then remove the note.
+fn truncate(file: &mut File, note: &Note) -> Result<()> {
+    if note.length < BOOTSTRAP_SIZE as u64 {
+        return Err(corrupt("maintenance file extent"));
+    }
+    durable(file)?;
+    if file.metadata()?.len() > note.length {
+        file.set_len(note.length)?;
+        durable(file)?;
+    }
+    fault("truncate");
+    Note::clear(file)?;
+    durable(file)?;
+    fault("commit");
     Ok(())
 }
-/// Identities a reuse record can carry for the file's current state. The
-/// preamble with both publication slots is unchanged between a record's write
-/// and its replay, and differs for every other published state of the file.
-/// The second form is the preamble-only identity of earlier builds.
-fn reuse_identity(file: &File) -> Result<[[u8; 32]; 2]> {
-    let mut bootstrap = vec![0; BOOTSTRAP_SIZE];
-    read_at(file, &mut bootstrap, 0)?;
-    Ok([
-        *blake3::hash(&bootstrap).as_bytes(),
-        *blake3::hash(&bootstrap[..128]).as_bytes(),
-    ])
+/// Permission to replace unused frames. There is none while a reader is admitted
+/// or validates the file. The writer does not have to wait for that, because it
+/// can append.
+pub(super) fn reuse_gate(domain: &Arc<leases::Domain>) -> Result<Option<leases::Gate>> {
+    match domain.gate(true) {
+        Err(Error::Busy) => Ok(None),
+        gate => gate.map(Some),
+    }
 }
-pub(super) fn reuse(file: &mut File, offset: u64, bytes: &[u8]) -> Result<()> {
-    let dir = leases::domain(file)?;
-    let _gate = leases::gate(&dir, true)?;
-    if leases::pending(&dir) {
+/// Replace an unused frame by another one of the same size.
+pub(super) fn reuse(file: &mut File, _: &leases::Gate, offset: u64, bytes: &[u8]) -> Result<()> {
+    if is_interrupted(file)? {
         return Err(Error::RecoveryRequired);
     }
-    let mut redo = Vec::with_capacity(40 + bytes.len());
-    redo.extend(reuse_identity(file)?[0]);
-    redo.extend(offset.to_le_bytes());
-    redo.extend(bytes);
-    checked_write(&dir, "reuse", &redo)?;
+    let length = file.metadata()?.len();
+    let note = Note {
+        work: Work::Reuse,
+        id: journal::random()?,
+        at: journal::after(length)?,
+        length,
+    };
+    let mut redo = Redo::with_capacity(bytes.len());
+    redo.begin = offset;
+    redo.push(bytes);
+    redo.write(file, note.at, &note.id)?;
+    note.write(file)?;
+    // One flush for both is enough. After a crash before its end, there can be
+    // a note without a record, and nothing has changed.
+    durable(file)?;
     fault("reuse-redo");
     #[cfg(test)]
     if fault_selected("reuse-partial") {
@@ -716,213 +744,55 @@ pub(super) fn reuse(file: &mut File, offset: u64, bytes: &[u8]) -> Result<()> {
     }
     write_at(file, bytes, offset)?;
     durable(file)?;
-    remove(&dir, "reuse")
+    fault("reuse-data");
+    // The next flush makes this durable, before anything can refer to later
+    // data. Until then the note means that the same bytes are written again, or
+    // that unpublished data goes.
+    file.set_len(length)?;
+    Note::clear(file)
 }
-fn frame_present(
-    file: &File,
-    decoder: &mut wire::FrameDecoder,
-    frame: &mut Vec<u8>,
-    reference: ObjectRef,
-    first: u64,
-    bound: u64,
-    length: u64,
-) -> Result<bool> {
-    if reference
-        .address
-        .offset
-        .checked_add(u64::from(reference.address.length))
-        .is_none_or(|end| end > bound.min(length))
-    {
-        return Ok(false);
+/// Move all frames that are not at their new place yet, and publish the result.
+/// Returns how many bytes it moved.
+fn resume(file: &mut File, note: &Note) -> Result<u64> {
+    let slide = Slide::read(file, note.at)?;
+    if slide.id != note.id {
+        return Err(corrupt("in-place compaction journal"));
     }
-    frame.resize(reference.address.length as usize, 0);
-    read_at(file, frame, reference.address.offset)?;
-    Ok(decoder.decode(reference, frame, first, bound).is_ok())
-}
-/// Whether a journal found at open still describes this file. The journal is
-/// stored outside the container and found by device and inode, so a file that
-/// was restored or replaced under the same inode inherits it. Every frame the
-/// remaining steps read must be where the journal says it is before the first
-/// destructive write: moved rows at their destination, the pending batch in
-/// its redo record, and the other rows at their source.
-///
-/// `Ok(false)` means the journal is stale: the file selects a head whose whole
-/// closure is intact without it, so dropping the journal loses nothing.
-/// Anything else is an error, and no byte of the file has been changed.
-fn journal_matches(
-    file: &File,
-    plan: &mut File,
-    manifest: &[u8],
-    done: u64,
-    replay: Option<(u64, &[u8])>,
-) -> Result<bool> {
-    let old = wire::Preamble::decode(&manifest[..128])?;
-    let root = spill::decode_ref(&manifest[256..300])?;
-    let generation = u64_at(manifest, 300);
-    let count = u64_at(manifest, 308);
-    let end = u64_at(manifest, 316);
-    let original_end = u64_at(manifest, 356);
+    let Slide {
+        old,
+        new,
+        root,
+        end,
+        original_end,
+        ..
+    } = slide;
     let first = old.first_record_offset();
-    let length = file.metadata()?.len();
-    let mut current = [0; 128];
-    read_at(file, &mut current, 0)?;
-    // This transaction completed and the file has published again since.
-    // Finalizing a second time would replace those newer heads.
-    if current[..] == manifest[128..256]
-        && Reader::open_at(file).is_ok_and(|reader| {
-            reader
-                .publication
-                .is_some_and(|p| p.generation > generation.saturating_add(1))
-        })
-    {
-        return Ok(false);
-    }
-    let unmoved = replay.map_or(done, |(next, _)| next);
-    let mut decoder = wire::FrameDecoder::default();
-    let mut frame = Vec::new();
-    // The slide starts only under the old preamble and ends before the new one.
-    let mut consistent = done == count || current[..] == manifest[..128];
-    plan.seek(SeekFrom::Start(0))?;
-    for row_index in 0..count {
-        if !consistent {
-            break;
-        }
-        let mut row = [0; PLAN_ROW];
-        plan.read_exact(&mut row)?;
-        let source = spill::decode_ref(&row[..44])?;
-        let mut moved = source;
-        moved.address.offset = u64_at(&row, 44);
-        consistent = if row_index < done {
-            frame_present(file, &mut decoder, &mut frame, moved, first, end, length)?
-        } else if let Some((_, redo)) = replay.filter(|_| row_index < unmoved) {
-            moved
-                .address
-                .offset
-                .checked_sub(u64_at(redo, 8))
-                .and_then(|at| usize::try_from(at).ok())
-                .and_then(|at| redo[16..].get(at..at.checked_add(moved.address.length as usize)?))
-                .is_some_and(|bytes| decoder.decode(moved, bytes, first, end).is_ok())
-        } else {
-            frame_present(
-                file,
-                &mut decoder,
-                &mut frame,
-                source,
-                first,
-                original_end,
-                length,
-            )?
-        };
-    }
-    // Until finalization the file still ends at the head this plan was made
-    // for. A longer or differently published file is another version of it.
-    if consistent && done < count {
-        consistent = length == original_end && original_end >= first + 160 && {
-            let mut bytes = [0; 160];
-            read_at(file, &mut bytes, original_end - 160)?;
-            wire::Trailer::decode(&bytes, &old, original_end - 160, length).is_ok_and(|trailer| {
-                trailer.commit.hash == root.hash
-                    && trailer.generation.checked_add(1) == Some(generation)
-            })
-        };
-    }
-    if consistent {
-        return Ok(true);
-    }
-    let mismatch = || corrupt("maintenance journal does not match this file");
-    let reader = match Reader::open_at(file) {
-        Ok(reader) => reader,
-        Err(Error::Io(error)) => return Err(error.into()),
-        Err(_) => return Err(mismatch()),
-    };
-    let Some(publication) = reader
-        .publication
-        .filter(|_| reader.recovery_diagnostics.is_empty())
-    else {
-        return Err(mismatch());
-    };
-    let options = ReclamationOptions::default();
-    let selected = FrozenFile {
-        file: file.try_clone()?,
-        header: reader.header,
-        end: reader.committed_end(),
-    };
-    match mark(
-        &selected,
-        &[publication.root],
-        &options,
-        temporary::Budget::new(options.limits.max_temp_bytes),
-    ) {
-        Ok(_) => Ok(false),
-        Err(Error::Io(error)) => Err(error.into()),
-        Err(_) => Err(mismatch()),
-    }
-}
-fn resume(file: &mut File, dir: &Path, recovering: bool) -> Result<u64> {
-    let m = checked_read(dir, "manifest", 512)?;
-    if m.len() != 372 {
-        return Err(corrupt("in-place manifest"));
-    }
-    let old = wire::Preamble::decode(&m[..128])?;
-    let new = wire::Preamble::decode(&m[128..256])?;
-    let root = spill::decode_ref(&m[256..300])?;
-    let mut current = [0; 128];
+    let mut current = [0; wire::PREAMBLE_SIZE];
     read_at(file, &mut current, 0)?;
     // Until finalization the old preamble is intact. During a torn final write
     // each byte must belong to this transaction's old/new preamble.
     if current
         .iter()
-        .enumerate()
-        .any(|(i, b)| *b != m[i] && *b != m[128 + i])
+        .zip(old.encode().iter().zip(&new.encode()))
+        .any(|(byte, (old, new))| byte != old && byte != new)
     {
         return Err(corrupt("maintenance file identity"));
     }
-    let generation = u64_at(&m, 300);
-    let count = u64_at(&m, 308);
-    let end = u64_at(&m, 316);
-    let original_end = u64_at(&m, 356);
-    let batch =
-        usize::try_from(u64_at(&m, 364)).map_err(|_| corrupt("maintenance batch bounds"))?;
-    if old.policy != wire::LocatorPolicy::Live
-        || new.policy != wire::LocatorPolicy::Live
-        || generation == u64::MAX
-        || end > original_end
-        || end.checked_add(320).is_none()
-        || batch == 0
-        || batch > 8 << 20
-        || count > u64::MAX / PLAN_ROW as u64
-    {
-        return Err(corrupt("maintenance bounds"));
-    }
-    let mut plan = File::open(dir.join("plan"))?;
-    if plan.metadata()?.len() != count * PLAN_ROW as u64 {
-        return Err(corrupt("maintenance plan length"));
-    }
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = [0; 8192];
-    loop {
-        let n = plan.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    if hasher.finalize().as_bytes() != &m[324..356] {
-        return Err(corrupt("maintenance plan checksum"));
-    }
-    plan.seek(SeekFrom::Start(0))?;
     let mut mapping =
         temporary::GraphTable::with_budget(256, temporary::Budget::new(temporary::MAX_DISK));
-    let mut expected = old.first_record_offset();
+    let mut hasher = blake3::Hasher::new();
+    let mut expected = first;
     let mut last_source = 0;
     let mut maximum_span = 0usize;
-    for _ in 0..count {
-        let mut row = [0; PLAN_ROW];
-        plan.read_exact(&mut row)?;
+    let mut rows = slide.rows(file, 0);
+    for _ in 0..slide.rows {
+        let mut row = [0; journal::ROW];
+        rows.read_exact(&mut row)?;
+        hasher.update(&row);
         let r = spill::decode_ref(&row[..44])?;
         let dest = u64_at(&row, 44);
         if r.address.length < 64
-            || r.address.length as usize > MAX_CHUNK_SIZE + 16384
+            || u64::from(r.address.length) > MAX_FRAME
             || r.address.length % 8 != 0
             || dest != expected
             || dest > r.address.offset
@@ -945,89 +815,54 @@ fn resume(file: &mut File, dir: &Path, recovering: bool) -> Result<u64> {
         expected += r.address.length as u64;
         last_source = r.address.offset + r.address.length as u64;
     }
-    if root.address.offset < new.first_record_offset()
-        || root
-            .address
-            .offset
-            .checked_add(root.address.length as u64)
-            .is_none_or(|n| n > end)
-        || expected != end
-    {
+    drop(rows);
+    if hasher.finalize().as_bytes() != &slide.rows_hash {
+        return Err(corrupt("maintenance plan checksum"));
+    }
+    if expected != end {
         return Err(corrupt("maintenance plan output"));
     }
-    let p = checked_read(dir, "progress", 8)?;
-    if p.len() != 8 {
-        return Err(corrupt("maintenance progress"));
-    }
-    let mut done = u64_at(&p, 0);
-    if done > count {
-        return Err(corrupt("maintenance progress count"));
-    }
-    let mut replay = None;
-    if dir.join("redo").exists() {
-        let redo = checked_read(dir, "redo", MAX_REDO)?;
-        if redo.len() < 16 {
-            return Err(corrupt("maintenance redo"));
+    let mut done = 0;
+    let mut turn = 0;
+    if let Some((newest, redo)) = slide.newest_redo(file)? {
+        if redo.next > slide.rows
+            || redo.begin < first
+            || redo
+                .begin
+                .checked_add(redo.payload().len() as u64)
+                .is_none_or(|n| n > end)
+        {
+            return Err(corrupt("maintenance redo extent"));
         }
-        let next = u64_at(&redo, 0);
-        if next > done {
-            if next > count
-                || u64_at(&redo, 8) < old.first_record_offset()
-                || u64_at(&redo, 8)
-                    .checked_add((redo.len() - 16) as u64)
-                    .is_none_or(|n| n > end)
-            {
-                return Err(corrupt("maintenance redo extent"));
-            }
-            replay = Some((next, redo));
-        }
-    }
-    // The transaction that just wrote this journal holds the file and its
-    // exclusive gate. A journal found at open is bound to the file first.
-    if recovering
-        && !journal_matches(
-            file,
-            &mut plan,
-            &m,
-            done,
-            replay.as_ref().map(|(next, redo)| (*next, redo.as_slice())),
-        )?
-    {
-        remove(dir, "manifest")?;
-        for name in ["plan", "progress", "redo"] {
-            remove(dir, name)?;
-        }
-        return Ok(0);
-    }
-    if let Some((next, redo)) = replay {
-        write_at(file, &redo[16..], u64_at(&redo, 8))?;
+        write_at(file, redo.payload(), redo.begin)?;
         durable(file)?;
-        checked_write(dir, "progress", &next.to_le_bytes())?;
-        done = next;
+        done = redo.next;
+        turn = 1 - newest;
     }
     let mut decoder = wire::FrameDecoder::default();
     let mut frame = Vec::with_capacity(maximum_span);
-    let capacity = (batch + maximum_span)
-        .min(usize::try_from(end - old.first_record_offset()).unwrap_or(usize::MAX));
-    let mut payload = Vec::with_capacity(capacity);
-    let mut redo = Vec::with_capacity(capacity + 16);
+    let mut redo = Redo::with_capacity(slide.capacity as usize);
     let mut moved = 0;
-    while done < count {
-        plan.seek(SeekFrom::Start(done * PLAN_ROW as u64))?;
+    // The rows are read through another descriptor of the same file, because
+    // the loop writes to this one.
+    let source = file.try_clone()?;
+    let mut rows = slide.rows(&source, done);
+    while done < slide.rows {
         let mut next = done;
-        let mut begin = 0;
-        payload.clear();
-        while next < count && (payload.len() < batch || payload.is_empty()) {
-            let mut row = [0; PLAN_ROW];
-            plan.read_exact(&mut row)?;
+        redo.clear();
+        while next < slide.rows
+            && (redo.payload().is_empty() || (redo.payload().len() as u64) < slide.batch)
+        {
+            let mut row = [0; journal::ROW];
+            rows.read_exact(&mut row)?;
             let r = spill::decode_ref(&row[..44])?;
             let dest = u64_at(&row, 44);
-            if payload.is_empty() {
-                begin = dest;
+            if redo.payload().is_empty() {
+                redo.begin = dest;
             }
             frame.resize(r.address.length as usize, 0);
             read_at(file, &mut frame, r.address.offset)?;
-            let view = decoder.decode(r, &frame, old.first_record_offset(), original_end)?;
+            let view = decoder.decode(r, &frame, first, original_end)?;
             let mut locators = [[0u8; 12]; 1024];
             for (i, entry) in locators.iter_mut().enumerate().take(view.child_count()) {
                 let c = view.child(i).ok_or(Error::Missing)?;
@@ -1049,30 +884,37 @@ fn resume(file: &mut File, dir: &Path, recovering: bool) -> Result<u64> {
             for (i, locator) in locators.iter().take(children).enumerate() {
                 frame[start + i * 12..start + (i + 1) * 12].copy_from_slice(locator);
             }
-            payload.extend(&frame);
+            redo.push(&frame);
             next += 1;
         }
-        redo.clear();
-        redo.extend(next.to_le_bytes());
-        redo.extend(begin.to_le_bytes());
-        redo.extend(&payload);
-        checked_write(dir, "redo", &redo)?;
+        if redo.payload().len() as u64 > slide.capacity {
+            return Err(corrupt("maintenance batch bounds"));
+        }
+        redo.next = next;
+        // This replaces the record before the previous one. All data up to the
+        // previous one is durable already.
+        slide.write_redo(file, turn, &redo)?;
+        durable(file)?;
         fault("redo");
         #[cfg(test)]
         if fault_selected("partial-data") {
-            write_at(file, &payload[..payload.len() / 2], begin)?;
+            write_at(
+                file,
+                &redo.payload()[..redo.payload().len() / 2],
+                redo.begin,
+            )?;
             fault("partial-data");
         }
-        write_at(file, &payload, begin)?;
+        write_at(file, redo.payload(), redo.begin)?;
         durable(file)?;
-        fault("data-sync");
-        checked_write(dir, "progress", &next.to_le_bytes())?;
         done = next;
-        moved += payload.len() as u64;
-        fault("progress");
+        turn = 1 - turn;
+        moved += redo.payload().len() as u64;
+        fault("data-sync");
     }
-    // Repeating finalization is safe even after a partial preamble, slot write,
-    // or truncate. The manifest remains durable until both heads and EOF sync.
+    drop(rows);
+    // Repeating finalization is safe even after a partial preamble or slot
+    // write. The note refers to the journal until both heads are durable.
     #[cfg(test)]
     if fault_selected("partial-preamble") {
         write_at(file, &new.encode()[..51], 0)?;
@@ -1081,7 +923,8 @@ fn resume(file: &mut File, dir: &Path, recovering: bool) -> Result<u64> {
     write_at(file, &new.encode(), 0)?;
     fault("preamble");
     for delta in 0..2 {
-        let publication_generation = generation
+        let publication_generation = slide
+            .generation
             .checked_add(delta)
             .ok_or(Error::Limit("maintenance generation"))?;
         let at = end + 160 * delta;
@@ -1111,16 +954,14 @@ fn resume(file: &mut File, dir: &Path, recovering: bool) -> Result<u64> {
         fault("slot");
     }
     durable(file)?;
-    file.set_len(end + 320)?;
-    durable(file)?;
-    fault("truncate");
-    // Manifest removal is the commit point for reader admission. Remaining
-    // disposable plan/progress/redo files can be removed after it.
-    remove(dir, "manifest")?;
-    fault("commit");
-    for name in ["plan", "progress", "redo"] {
-        remove(dir, name)?;
-    }
+    // From here on the journal is not needed, and it goes before the note does.
+    let note = Note {
+        work: Work::Truncate,
+        length: end + 320,
+        ..*note
+    };
+    note.write(file)?;
+    truncate(file, &note)?;
     Ok(moved)
 }
 

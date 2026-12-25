@@ -909,6 +909,128 @@ fn destination_fence_survives_replacement_and_old_pins_survive_compaction() {
         Err(Error::Busy)
     ));
 }
+/// Everything in the directory, except the store.
+#[cfg(unix)]
+fn beside(path: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(path.parent().unwrap()).unwrap();
+    entries
+        .map(|entry| entry.unwrap().path())
+        .filter(|other| other != path)
+        .collect()
+}
+#[cfg(unix)]
+#[test]
+fn the_lock_file_of_a_name_exists_only_while_there_is_a_writer() {
+    let (dir, mut store) = store();
+    let path = dir.path().join("db.sac");
+    let s = snapshot(&mut store, b"content");
+    store.publish(s).unwrap();
+    assert_eq!(beside(&path).len(), 1);
+    store.compact().unwrap();
+    // The replaced file goes in the background, and closing waits for that.
+    let is_lock = |other: &PathBuf| other.extension().is_some_and(|end| end == "lock");
+    assert_eq!(
+        beside(&path).iter().filter(|other| is_lock(other)).count(),
+        1
+    );
+    drop(store);
+    assert!(beside(&path).is_empty());
+    // An existing file is locked itself.
+    let mut store = NativeStore::open(&path, true).unwrap();
+    assert!(beside(&path).is_empty());
+    assert!(matches!(NativeStore::open(&path, true), Err(Error::Busy)));
+    assert!(NativeStore::create_live(&path, [3; 16]).is_err());
+    store.compact().unwrap();
+    assert!(matches!(NativeStore::open(&path, true), Err(Error::Busy)));
+    drop(store);
+    assert!(beside(&path).is_empty());
+
+    // A lock file from a killed writer or an earlier build is used again.
+    std::fs::remove_file(&path).unwrap();
+    let lock_file = fence_path(
+        &dir.path().canonicalize().unwrap(),
+        path.file_name().unwrap(),
+    );
+    std::fs::write(&lock_file, b"").unwrap();
+    drop(NativeStore::create_live(&path, [3; 16]).unwrap());
+    assert!(!lock_file.exists());
+
+    // Someone else has the name of the lock file now, so it has to stay.
+    let store = NativeStore::create_live(&path, [3; 16]).unwrap();
+    std::fs::rename(&lock_file, dir.path().join("moved")).unwrap();
+    std::fs::write(&lock_file, b"other").unwrap();
+    drop(store);
+    assert_eq!(std::fs::read(&lock_file).unwrap(), b"other");
+}
+/// The previous writer replaces the file while the next one is opening it.
+#[cfg(unix)]
+#[test]
+fn writers_take_turns_while_each_replaces_the_file() {
+    let (dir, mut store) = store();
+    let path = dir.path().join("db.sac");
+    let s = snapshot(&mut store, b"0");
+    store.publish(s).unwrap();
+    drop(store);
+    let last = Mutex::new(s.hash);
+    let turns = std::sync::atomic::AtomicUsize::new(0);
+    let next = || turns.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    std::thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(|| {
+                for _ in 0..15 {
+                    let mut store = loop {
+                        match NativeStore::open(&path, true) {
+                            Ok(store) => break store,
+                            Err(Error::Busy) => std::thread::yield_now(),
+                            Err(error) => panic!("{error}"),
+                        }
+                    };
+                    // Each writer finds what the previous one has left.
+                    let found = store.reader().snapshot().unwrap().hash;
+                    assert_eq!(found, *last.lock().unwrap());
+                    let s = snapshot(&mut store, next().to_string().as_bytes());
+                    store.publish(s).unwrap();
+                    store.compact().unwrap();
+                    *last.lock().unwrap() = s.hash;
+                    assert!(names_file(store.file.get_mut().unwrap(), &path).unwrap());
+                }
+            });
+        }
+    });
+    let store = NativeStore::open(&path, true).unwrap();
+    store.validate().unwrap();
+    assert_eq!(turns.load(std::sync::atomic::Ordering::SeqCst), 90);
+    drop(store);
+    assert!(beside(&path).is_empty());
+}
+/// Each writer removes the lock file while the others are opening it.
+#[cfg(unix)]
+#[test]
+fn writers_that_come_and_go_at_the_same_time_never_share_a_name() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("name");
+    let (inside, entered) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                for _ in 0..1500 {
+                    match publication_fence(&path) {
+                        Ok(_fence) => {
+                            assert_eq!(inside.fetch_add(1, Ordering::SeqCst), 0);
+                            entered.fetch_add(1, Ordering::Relaxed);
+                            inside.fetch_sub(1, Ordering::SeqCst);
+                        }
+                        Err(Error::Busy) => (),
+                        Err(error) => panic!("{error}"),
+                    }
+                }
+            });
+        }
+    });
+    assert!(entered.load(Ordering::Relaxed) > 0);
+    assert!(beside(&path).is_empty());
+}
 #[cfg(unix)]
 #[test]
 fn replaced_ancestor_directory_is_rejected_at_publication() {
@@ -2347,6 +2469,41 @@ fn compaction_finish_classifies_only_observed_deadline_interruptions() {
 }
 
 #[test]
+fn a_pause_limit_applies_to_a_prepared_cutover_but_not_to_a_whole_compaction() {
+    let (_dir, mut store) = store();
+    let root = snapshot(&mut store, b"selected source");
+    let selected = store.publish(root).unwrap();
+    // Every cutover takes longer than this, as one on a slow device does.
+    let no_pause = CompactionBudget {
+        max_pause: Duration::ZERO,
+        ..Default::default()
+    };
+    let mut job = store.begin_compaction().unwrap();
+    job.set_budget(no_pause.clone()).unwrap();
+    job.copy().unwrap();
+    assert!(matches!(
+        store.finish_compaction(job),
+        Err(Error::Limit("compaction pause or elapsed work"))
+    ));
+    // The whole call is still bounded. The step that finds the time used up
+    // decides the error, and the source is unchanged in every case.
+    assert!(
+        store
+            .compact_within(CompactionBudget {
+                max_elapsed: Duration::ZERO,
+                ..Default::default()
+            })
+            .is_err()
+    );
+    assert_eq!(store.root().unwrap(), selected);
+    let identity = store.file_identity;
+    store.compact_within(no_pause).unwrap();
+    assert_ne!(store.file_identity, identity);
+    assert_eq!(store.root().unwrap().root.hash, selected.root.hash);
+    store.validate().unwrap();
+}
+
+#[test]
 fn compaction_finish_deadline_and_caller_cancel_preserve_selected_source() {
     for caller_cancel in [false, true] {
         let (_dir, mut store) = store();
@@ -2828,4 +2985,81 @@ fn closure_copy_parallel_edge_cases_and_cancellation() {
     };
     assert_eq!(copy_cancel(1), 5);
     assert_eq!(copy_cancel(4), 5);
+}
+
+#[test]
+fn rewrite_handles_reordered_duplicated_and_tampered_children_canonically() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rewrite-adversarial.sac");
+    let mut store = NativeStore::create_live(&path, [41; 16]).unwrap();
+
+    let mut leaves = Vec::new();
+    for i in 0..160u32 {
+        let payload = format!("leaf-item-{i:04}");
+        leaves.push(store.put(20, 1, payload.as_bytes(), &[]).unwrap());
+    }
+    let body: Vec<u8> = (0..18_000).map(|i| ((i * 31 + 17) % 251) as u8).collect();
+    let initial_children = leaves[..140].to_vec();
+    let parent = store.put(10, 1, &body, &initial_children).unwrap();
+    assert_eq!(
+        parent.hash,
+        CanonicalObject::hash_parts(10, 1, &body, &initial_children)
+    );
+
+    // 1. Reordered middle slice + duplicate children must preserve exact canonical hash
+    //    and validate cleanly after reopen.
+    let mut reordered = initial_children.clone();
+    reordered[10..130].reverse();
+    reordered[60] = leaves[0];
+    reordered[61] = leaves[0];
+    let mut body2 = body.clone();
+    body2[0] ^= 0x5A;
+    body2[12_345] ^= 0xA5;
+    let rewritten = store.rewrite_at(parent, 10, 1, &body2, &reordered).unwrap();
+    assert_eq!(
+        rewritten.hash,
+        CanonicalObject::hash_parts(10, 1, &body2, &reordered)
+    );
+
+    // 2. Grow and shrink across multiple 4 KiB subtree boundaries.
+    let mut grown_children = reordered.clone();
+    grown_children.extend_from_slice(&leaves[140..160]);
+    let mut grown_body = body2.clone();
+    grown_body.extend_from_slice(&[0xCC; 5_000]);
+    let grown = store
+        .rewrite_at(rewritten, 10, 1, &grown_body, &grown_children)
+        .unwrap();
+    assert_eq!(
+        grown.hash,
+        CanonicalObject::hash_parts(10, 1, &grown_body, &grown_children)
+    );
+
+    let shrunk = store
+        .rewrite_at(grown, 10, 1, &grown_body[..1234], &grown_children[..3])
+        .unwrap();
+    assert_eq!(
+        shrunk.hash,
+        CanonicalObject::hash_parts(10, 1, &grown_body[..1234], &grown_children[..3])
+    );
+
+    // 3. Adversarial: forged child hash or bogus physical address MUST be rejected
+    //    even when surrounded by identical prefix/suffix children!
+    let mut tampered = initial_children.clone();
+    tampered[70].hash.0[0] ^= 0x01;
+    assert!(store.rewrite_at(parent, 10, 1, &body, &tampered).is_err());
+
+    let mut bogus_addr = initial_children.clone();
+    bogus_addr[70].address.offset = bogus_addr[70].address.offset.saturating_add(1);
+    assert!(store.rewrite_at(parent, 10, 1, &body, &bogus_addr).is_err());
+
+    // 4. Publish and cold-reopen full validation.
+    let snap = snapshot(&mut store, b"rewrite-adv");
+    store.publish(snap).unwrap();
+    drop(store);
+
+    let reopened = NativeStore::open(&path, false).unwrap();
+    reopened.validate().unwrap();
+    let loaded = reopened.get_verified_shared(rewritten).unwrap();
+    assert_eq!(loaded.bytes, body2);
+    assert_eq!(loaded.children, reordered);
 }
