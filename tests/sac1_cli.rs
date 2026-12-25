@@ -2891,6 +2891,7 @@ fn damaged_archives_name_what_they_lost_and_give_back_the_rest() {
     assert_eq!(output.unwrap().status.code(), Some(2));
 }
 
+#[cfg(all(feature = "trust", feature = "privacy-age"))]
 #[test]
 fn keygen_takes_its_file_as_sac_registry_does() {
     let directory = tempfile::tempdir().unwrap();
