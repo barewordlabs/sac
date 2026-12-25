@@ -251,13 +251,16 @@ fn compaction_runs_beside_writers_readers_and_snapshots() {
         500 + written.iter().map(|n| u64::from(*n)).sum::<u64>()
     );
     snapshot.verify().unwrap();
-    // Beside the store there is only its WAL.
+    // Beside the store there is only its WAL (and on Windows the NTFS
+    // publication-fence directory).
     let names: Vec<_> = std::fs::read_dir(directory.path())
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     assert!(
-        names.iter().all(|name| name.starts_with("db.sac")),
+        names.iter().all(
+            |name| name.starts_with("db.sac") || (cfg!(windows) && name == ".sac1-publication")
+        ),
         "{names:?}"
     );
 }
