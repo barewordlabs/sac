@@ -1,0 +1,220 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Dry-run version tag (e.g. v0.2.0); leave empty to use Cargo.toml version"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-tag:
+    name: Verify tag & workspace version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Validate tag matches Cargo.toml versions
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          crate_version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          reg_version="$(python3 -c 'import tomllib; print(tomllib.load(open("registry/Cargo.toml", "rb"))["package"]["version"])')"
+          if [[ "$crate_version" != "$reg_version" ]]; then
+            echo "::error::Version mismatch: Cargo.toml=$crate_version vs registry/Cargo.toml=$reg_version"
+            exit 1
+          fi
+
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            tag="${{ github.ref_name }}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            tag="${{ inputs.tag }}"
+          else
+            tag="v${crate_version}"
+          fi
+
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag format: $tag"
+            exit 1
+          fi
+
+          version="${tag#v}"
+          if [[ "$version" != "$crate_version" ]]; then
+            echo "::error::Tag $tag does not match Cargo.toml version $crate_version"
+            exit 1
+          fi
+
+          prerelease="false"
+          if [[ "$version" == *-* ]]; then
+            prerelease="true"
+          fi
+
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: verify-tag
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            native_smoke: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            native_smoke: true
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            native_smoke: true
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            native_smoke: false
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            native_smoke: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Build release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "${{ matrix.target }}" --bin sac
+          cargo build --release --locked --target "${{ matrix.target }}" -p sac-registry --bin sac-registry
+      - name: Smoke-test release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          exe=""
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            exe=".exe"
+          fi
+          sac_bin="target/${{ matrix.target }}/release/sac${exe}"
+          reg_bin="target/${{ matrix.target }}/release/sac-registry${exe}"
+          test -f "$sac_bin"
+          test -f "$reg_bin"
+
+          if [[ "${{ matrix.native_smoke }}" == "true" ]]; then
+            "$sac_bin" --version | grep -F "${{ needs.verify-tag.outputs.version }}"
+            "$reg_bin" --version | grep -F "${{ needs.verify-tag.outputs.version }}"
+            work="$(mktemp -d)"
+            trap 'rm -rf "$work"' EXIT
+            mkdir -p "$work/src"
+            printf 'sac-release-smoke\n' > "$work/src/hello.txt"
+            "$sac_bin" pack "$work/src" "$work/smoke.sac"
+            "$sac_bin" verify "$work/smoke.sac"
+            "$sac_bin" extract "$work/smoke.sac" "$work/out"
+            cmp -s "$work/src/hello.txt" "$work/out/hello.txt"
+          else
+            lipo -archs "$sac_bin" | grep -Fx "x86_64"
+            lipo -archs "$reg_bin" | grep -Fx "x86_64"
+          fi
+      - name: Package release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          exe=""
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            exe=".exe"
+          fi
+          tag="${{ needs.verify-tag.outputs.tag }}"
+          stem="sac-${tag}-${{ matrix.target }}"
+          mkdir -p "dist/${stem}"
+          cp "target/${{ matrix.target }}/release/sac${exe}" "dist/${stem}/"
+          cp "target/${{ matrix.target }}/release/sac-registry${exe}" "dist/${stem}/"
+          cp LICENSE "dist/${stem}/LICENSE"
+          cp registry/LICENSE "dist/${stem}/LICENSE-APACHE"
+          cp registry/NOTICE "dist/${stem}/NOTICE"
+          cp README.md "dist/${stem}/README.md"
+          cp CHANGELOG.md "dist/${stem}/CHANGELOG.md"
+
+          mkdir -p upload
+          if [[ "${{ matrix.archive }}" == "tar.gz" ]]; then
+            tar -C dist -czf "upload/${stem}.tar.gz" "${stem}"
+          else
+            7z a -tzip "upload/${stem}.zip" "./dist/${stem}" >/dev/null
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: upload/*
+          if-no-files-found: error
+
+  publish:
+    name: Checksums & GitHub Release
+    needs: [verify-tag, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Generate and verify SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          LC_ALL=C sh -c 'sha256sum sac-* > SHA256SUMS'
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: dist/SHA256SUMS
+          if-no-files-found: error
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ needs.verify-tag.outputs.tag }}"
+          args=(
+            release create "$tag"
+            dist/*
+            --repo "${{ github.repository }}"
+            --verify-tag
+            --title "SAC ${tag}"
+            --generate-notes
+          )
+          if [[ "${{ needs.verify-tag.outputs.prerelease }}" == "true" ]]; then
+            args+=(--prerelease)
+          fi
+          gh "${args[@]}"

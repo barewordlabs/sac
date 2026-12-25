@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased — 0.2.0 prerelease
+## 0.2.0 — 2026-12-24
+
+- Make directory verification, listing, extraction, damage survey, and path
+  updates/removals iterative so 200-level trees run cleanly within Windows's
+  1 MiB default main-thread stack. Add cross-OS GitHub Actions CI
+  (`.github/workflows/ci.yml`) and a tag-driven 5-target release workflow
+  (`.github/workflows/release.yml`).
 
 - Extend `MemtableStore`:
   - Add `snapshot`, a consistent view with `get`, `iter`, `range` and `prefix` in
@@ -96,6 +102,7 @@
   the file itself, which the system ends when a program stops or is killed. Before,
   every live file that was ever opened left a directory there. What earlier builds
   left goes away by itself while SAC is in use, and then the directory does too.
+  Directories in use, with a journal or with anything unknown stay.
 
 - Keep the journal of an in-place compaction inside the file. An interrupted
   compaction now completes after the file was moved or copied and through a hard

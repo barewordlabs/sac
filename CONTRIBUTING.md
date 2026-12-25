@@ -5,8 +5,11 @@ Open an issue before you start a large change.
 
 ## License of contributions
 
-SAC is licensed under the [MIT License](LICENSE). When you submit a
-contribution, you agree to license it under the same terms.
+The `sac` crate and CLI are licensed under the [MIT License](LICENSE); the
+optional `sac-registry` companion in `registry/` is licensed under the
+[Apache License, Version 2.0](registry/LICENSE) (see
+[registry/NOTICE](registry/NOTICE)). When you submit a contribution, you agree
+to license it under the license of the crate you modify.
 
 ## Report a problem
 
@@ -23,8 +26,11 @@ GitHub Actions runs the full matrix automatically on pushes to `main` and pull
 requests via [.github/workflows/ci.yml](.github/workflows/ci.yml) (native Linux,
 macOS, and Windows test runs, core-only and optional feature matrix, MSRV 1.90,
 independent Python conformance reader, `tools/performance`, bounded ASan fuzz
-soak across all 8 targets, and `cargo audit`). The same checks run locally
-through the checked Voss build graph in [build.voss](build.voss) (or
+soak across all 8 targets, and `cargo audit`). Tagged releases (`vX.Y.Z`) build
+and publish verified Linux, macOS, and Windows `sac` + `sac-registry` bundles
+with `SHA256SUMS` via
+[.github/workflows/release.yml](.github/workflows/release.yml). The same checks
+run locally through the checked Voss build graph in [build.voss](build.voss) (or
 `tools/ci.sh` in environments without `voss`). Run them before you open a pull
 request:
 

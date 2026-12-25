@@ -280,13 +280,19 @@ A limit error means that the check is incomplete. Read the
 
 ## Development
 
-SAC has no hosted continuous integration. The checks run on your computer, on
-request:
+GitHub Actions runs the cross-OS CI matrix (Linux, macOS, Windows, core-only,
+individual feature matrix, MSRV 1.90, independent Python conformance reader,
+8-target ASan fuzz smoke soak, and `cargo audit`) via
+[.github/workflows/ci.yml](.github/workflows/ci.yml). The same checks run
+locally through [build.voss](build.voss) or `tools/ci.sh`:
 
 ```sh
-tools/ci.sh
+voss build pipeline run ci-full   # or `tools/ci.sh` without Voss
 ```
 
+Tagged releases (`vX.Y.Z`) build and publish cross-OS `sac` and `sac-registry`
+release archives with `SHA256SUMS` via
+[.github/workflows/release.yml](.github/workflows/release.yml).
 [CONTRIBUTING.md](CONTRIBUTING.md) describes each job.
 
 ## Security
@@ -296,4 +302,7 @@ Report a vulnerability in private through GitHub security advisories. See
 
 ## License
 
-SAC is licensed under the [MIT License](LICENSE).
+The `sac` crate and CLI are licensed under the [MIT License](LICENSE). The
+optional `sac-registry` companion in `registry/` is licensed under the
+[Apache License, Version 2.0](registry/LICENSE); see
+[registry/NOTICE](registry/NOTICE) for attribution details.

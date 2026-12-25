@@ -10,11 +10,15 @@ repository  = "https://github.com/barewordlabs/sac"
 readme      = "README.md"
 categories  = ["encoding", "parser-implementations"]
 keywords    = ["sac", "container", "binary-format", "blake3", "merkle"]
+# The crates.io package named `sac` is an unrelated project; distribute SAC via
+# GitHub Releases and git dependencies rather than crates.io.
+publish     = false
 # Keep the published package to the crate and specification; executable
 # conformance vectors, fuzz targets and recovery tools live in the repository.
 exclude = [
     ".agents/",
     ".cargo/",
+    ".github/",
     "AGENTS.md",
     "CLAUDE.md",
     "build.voss",
