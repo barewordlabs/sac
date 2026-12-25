@@ -19,10 +19,14 @@ contribution, you agree to license it under the same terms.
 
 You need a Rust toolchain. The minimum supported Rust version is 1.90.
 
-SAC has no hosted continuous integration. The checks run on your computer, on
-request, through the checked Voss build graph in [build.voss](build.voss) (or
-`tools/ci.sh` in environments without `voss`). Run all of them before you open a
-pull request:
+GitHub Actions runs the full matrix automatically on pushes to `main` and pull
+requests via [.github/workflows/ci.yml](.github/workflows/ci.yml) (native Linux,
+macOS, and Windows test runs, core-only and optional feature matrix, MSRV 1.90,
+independent Python conformance reader, `tools/performance`, bounded ASan fuzz
+soak across all 8 targets, and `cargo audit`). The same checks run locally
+through the checked Voss build graph in [build.voss](build.voss) (or
+`tools/ci.sh` in environments without `voss`). Run them before you open a pull
+request:
 
 ```sh
 voss build --plan --json    # inspect the build graph
@@ -60,18 +64,16 @@ checks to a remote SSH build host with automatic local fallback, use
 | `features` | Tests with each optional feature alone. |
 | `msrv` | Build with the minimum supported Rust version. |
 | `fuzz-build` | Build of the fuzz targets. Needs a nightly toolchain and `cargo-fuzz`. |
+| `fuzz-smoke` | Build and bounded ASan smoke soak across all 8 fuzz targets (`tools/fuzz_smoke.sh`). |
+| `perf-check` | Compile check of the `tools/performance` benchmark crate. |
 | `package` | Build and file list of the crate package. |
+| `windows` | Lint and link of the Windows build. Needs a MinGW-w64 linker and the `x86_64-pc-windows-gnu` target. To run the programs, use Windows. |
 | `audit` | Dependencies with published advisories. Needs `cargo-audit` and network access. |
 | `python` | The independent Python reader and the conformance vectors. |
 
 If a required tool is missing, the job fails. The standalone runner prints
 installation instructions for missing Python packages, Rust MSRV, and fuzz tooling.
 
-The script runs the tests of each test program on one thread. Some tests start
-a child process, and a new child holds a copy of each open file lock for a
-short time. If you run `cargo test` with parallel tests on a loaded computer, a
-test that closes a store and opens it again can fail with `Busy`. Run that test
-again, or set `RUST_TEST_THREADS=1`.
 Say in your pull request which jobs you ran and on which operating system.
 
 The CLI and privacy integration tests accept `SAC_TEST_BIN` as an override for
@@ -111,8 +113,12 @@ The fuzz targets are in `fuzz/`. They need a nightly toolchain and
 ```sh
 cargo install cargo-fuzz --locked
 cargo +nightly fuzz build --dev
-cargo +nightly fuzz run read_sac1
+cargo +nightly fuzz run hostile_graph
 ```
+
+`read_sac1` reads its input as an archive. Nearly every change of it fails a hash,
+so it tests admission. `hostile_graph` damages a graph of core objects before it
+is hashed, and tests the rules behind the hashes.
 
 ## Rules for a change
 

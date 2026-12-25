@@ -184,18 +184,14 @@ impl Delta {
             Self::Bucket(trie) => Ok(trie
                 .verified_entries(store)?
                 .into_iter()
-                .map(|(key, value)| {
-                    (
-                        key,
-                        match value {
-                            sac::resources::live_map::Value::Inline(bytes) => {
-                                MergeValue::Inline(bytes)
-                            }
-                            sac::resources::live_map::Value::Blob { length, reference } => {
-                                MergeValue::Blob { length, reference }
-                            }
-                        },
-                    )
+                .filter_map(|(key, value)| match value {
+                    sac::resources::live_map::Value::Inline(bytes) => {
+                        Some((key, MergeValue::Inline(bytes)))
+                    }
+                    sac::resources::live_map::Value::Blob { length, reference } => {
+                        Some((key, MergeValue::Blob { length, reference }))
+                    }
+                    sac::resources::live_map::Value::Tombstone => None,
                 })
                 .collect()),
             Self::Paged { snapshot: None, .. } => Ok(BTreeMap::new()),

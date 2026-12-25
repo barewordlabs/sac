@@ -30,17 +30,23 @@ restores recorded names, symbolic links whose targets can name paths outside
 the tree, and permission bits without set-user-ID, set-group-ID or sticky.
 Neither writes an entry through a link. `privacy-wrap` keeps its private copy
 of the plaintext beside the input, without a name, and never at the wrapper's
-destination. Native
-writable publication and confined extraction currently require a Unix host.
+destination. On Windows, extraction also refuses names with a meaning of their
+own, such as devices, streams (`a:b`) and names with a backslash. Same-file
+maintenance requires a Unix host.
 
 Optional signature verification uses caller-supplied trust policy. age privacy
 requires external post-quantum identities and refuses classic X25519 keys.
-Neither content hashes nor included signatures alone establish publisher authorization, freshness or application correctness.
-Unsafe Rust is denied throughout the crate except the small audited native
-syscall adapter for effective UID and hole punching. Its synchronous calls do
-not expose pointers to callers. Native compression and cryptographic dependencies
+Neither content hashes nor included signatures alone establish publisher
+authorization, freshness or application correctness.
+Unsafe Rust is denied throughout the crate (`unsafe_code = "deny"`) except in
+two small audited native syscall adapters: `src/v1/native/platform.rs` (Unix
+read-ahead advice, effective UID, hole punching, and preallocated private
+spill-file mapping) and `src/v1/native/windows.rs` (local NTFS volume/directory
+checks, exclusive range locking, and no-clobber rename). No raw pointers escape
+those modules, and mapped spill files are unlinked, preallocated, and owned by a
+single table. Native compression and cryptographic dependencies
 retain their own implementation boundaries. Same-file maintenance requires the
-cooperating reader and persistent journal contract in
+cooperating reader and journal contract in
 [the maintenance documentation](docs/same-file-maintenance.md).
 
 ## Registry

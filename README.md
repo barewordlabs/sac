@@ -19,7 +19,8 @@ The current wire format is **SAC1**. Each file starts with the four ASCII bytes
 - **Add your own records.** An application profile stores application data
   next to the files. SAC authenticates the data. The application defines its
   meaning.
-- **Repair damaged bytes** with optional Reed–Solomon recovery records.
+- **Repair damaged bytes** with optional Reed–Solomon recovery records. Without
+  them, `--skip-damaged` still restores every file that is intact.
 - **Read a file without this implementation.** An independent Python reader
   uses only the specification and two public libraries.
 
@@ -82,10 +83,11 @@ sac unpack portable.sac ./recovered
   path.
 - Each command accepts finite limits for input, output, temporary storage,
   memory, entries and time.
-- Status and diagnostics are JSON. Exit code 0 is success, 1 is a failure and 2
-  is a usage error.
+- At a terminal, results and errors are text. When a program captures them, or
+  with `--json`, they are JSON. Exit code 0 is success, 1 is a failure and 2 is a
+  usage error.
 
-Run `sac --help` for the full command list. The [CLI guide](docs/sac1-cli.md)
+Run `sac` for the command list and `sac COMMAND --help` for one command. The [CLI guide](docs/sac1-cli.md)
 describes each command.
 
 ## Quick start: Rust
@@ -149,6 +151,8 @@ the configurable timer, combined table-memory limit and WAL
 limits apply backpressure before accepting more data. `open` validates and
 replays the WAL after interruption. Use `close` to observe final checkpoint
 errors; dropping the handle retains acknowledged writes in the WAL.
+`snapshot` gives a consistent view for reads and ordered scans, and `compact`
+shrinks the file while the store is in use.
 
 The store uses a dedicated `sac.memtable.v2` profile and recovers/upgrades v1
 stores. It supports arbitrary binary keys up to 2,047 bytes. See the [usage example](examples/memtable.rs),
@@ -164,7 +168,7 @@ stores. It supports arbitrary binary keys up to 2,047 bytes. See the [usage exam
 | `trust` | Yes | Ed25519 COSE signature verification under a policy that the caller supplies. |
 | `privacy-age` | Yes | Post-quantum [age encryption](docs/privacy-age.md) of a complete sealed archive. Includes `native`. |
 | `compression` | No | Zstandard encoding and accelerated native decoding. |
-| `http` | No | Bounded HTTP range reads and `sac read URL`. |
+| `http` | Yes | Bounded HTTP range reads and `sac read URL`. |
 | `serde` | No | Serialization of object hashes and references. |
 
 A reader with `default-features = false` is a portable core reader. It decodes
@@ -247,7 +251,10 @@ A limit error means that the check is incomplete. Read the
 - Native live-store publication supports Unix and local NTFS on Windows.
   Windows uses file and directory flushes and requires a writable parent
   directory for the publication fence and namespace changes.
-- Confined extraction and same-file maintenance require a Unix host.
+- Same-file maintenance requires a Unix host. Extraction works on Unix and
+  Windows. On Windows, `extract` refuses names that the system would change, such
+  as `CON` or `a:b`, and symbolic links need Developer Mode. `unpack` handles
+  every archive.
 - Hole punching for same-file maintenance operates on supported macOS and
   Linux filesystems.
 
@@ -259,7 +266,9 @@ A limit error means that the check is incomplete. Read the
 | [Core format and API](specs/01-sac-core-v1.md) | The wire layout, canonical objects, schemas, limits and verification boundaries. |
 | [Generic metadata profile](specs/02-generic-metadata-v1.md) | The `sac.metadata.v1` profile. |
 | [Recovery records](specs/03-recovery-records-v1.md) | The erasure code and the record formats. |
+| [Memtable checkpoint and WAL](specs/04-memtable-v1.md) | The `sac.memtable.v2` checkpoint profile and durable sidecar WAL. |
 | [Live map profile](specs/05-live-map-v1.md) | Bucketed authenticated deltas, native publication and plain resource export. |
+| [Indexed table profile](specs/06-indexed-table-v1.md) | Bounded key-value lookup tables (`sac.indexed_table.v1`). |
 | [CLI guide](docs/sac1-cli.md) | Each `sac` command, its limits and its diagnostics. |
 | [Rust API notes](docs/api-notes.md) | Buffering, caches, borrowed reads and compaction. |
 | [Same-file maintenance](docs/same-file-maintenance.md) | In-place compaction, online reclamation and the reader contract. |

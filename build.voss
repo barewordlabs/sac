@@ -11,7 +11,6 @@ fn feature_check(feature: String) -> ProductSpec => bundle_spec {
     name = "feature-" + feature
     kind = "task"
     cache = false
-    environment = ["RUST_TEST_THREADS": "1"]
     commands {
         run "cargo" { arguments ["test", "--locked", "--no-default-features", "--features", feature, "--lib", "--bins", "--tests", "--examples"] }
         run "cargo" { arguments ["test", "--locked", "--no-default-features", "--features", feature, "--doc"] }
@@ -53,19 +52,19 @@ output = build {
     // -----------------------------------------------------------------------
     task "rust" {
         cache = false
-        environment = ["RUST_TEST_THREADS": "1"]
+        environment = ["RUSTDOCFLAGS": "-D warnings"]
         commands {
             run "cargo" { arguments ["fmt", "--all", "--check"] }
             run "cargo" { arguments ["clippy", "--locked", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings"] }
             run "cargo" { arguments ["test", "--locked", "--workspace", "--all-features", "--lib", "--bins", "--tests", "--examples"] }
             run "cargo" { arguments ["test", "--locked", "--workspace", "--all-features", "--doc"] }
+            run "cargo" { arguments ["doc", "--locked", "--no-deps", "--workspace", "--all-features"] }
         }
         inputs = ["Cargo.toml", "Cargo.lock", "src", "tests", "examples", "registry", "conformance"]
     }
 
     task "core-only" {
         cache = false
-        environment = ["RUST_TEST_THREADS": "1"]
         commands {
             run "cargo" { arguments ["clippy", "--locked", "--all-targets", "--no-default-features", "--", "-D", "warnings"] }
             run "cargo" { arguments ["test", "--locked", "--no-default-features", "--lib", "--bins", "--tests", "--examples"] }
@@ -107,6 +106,34 @@ output = build {
         inputs = ["Cargo.toml", "Cargo.lock", "src", "registry", "fuzz"]
     }
 
+    task "fuzz-smoke" {
+        cache = false
+        commands {
+            run "sh" { arguments ["tools/fuzz_smoke.sh"] }
+        }
+        inputs = ["Cargo.toml", "Cargo.lock", "src", "registry", "fuzz", "conformance", "tools/fuzz_smoke.sh"]
+    }
+
+    task "perf-check" {
+        cache = false
+        commands {
+            run "cargo" { arguments ["check", "--manifest-path", "tools/performance/Cargo.toml", "--locked"] }
+        }
+        inputs = ["Cargo.toml", "Cargo.lock", "src", "tools/performance"]
+    }
+
+    // Lints the Windows code and links every test program for it. Running them
+    // needs Windows. Needs the Rust target and a MinGW-w64 linker.
+    task "windows" {
+        cache = false
+        environment = ["CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER": "x86_64-w64-mingw32-gcc"]
+        commands {
+            run "cargo" { arguments ["clippy", "--locked", "--target", "x86_64-pc-windows-gnu", "--workspace", "--all-features", "--all-targets", "--", "-D", "warnings"] }
+            run "cargo" { arguments ["test", "--locked", "--no-run", "--target", "x86_64-pc-windows-gnu", "--workspace", "--all-features", "--lib", "--bins", "--tests"] }
+        }
+        inputs = ["Cargo.toml", "Cargo.lock", "src", "tests", "examples", "registry", "conformance"]
+    }
+
     // Fails on published vulnerabilities. Needs network access for the database.
     task "audit" {
         cache = false
@@ -127,12 +154,18 @@ output = build {
 
     task "python" {
         cache = false
+        uses [product("sac-dev")]
+        environment = [
+            "SAC_TEST_BINARY": "{dep:sac-dev}/bin/sac{exe}",
+            "SAC_REQUIRE_NATIVE": "1",
+        ]
         commands {
             run "{var:python}" { arguments ["tools/generate_conformance.py", "--check"] }
             run "{var:python}" { arguments ["tools/test_sac1_recover.py"] }
             run "{var:python}" { arguments ["tools/test_sac1_recovery_records.py"] }
+            run "{var:python}" { arguments ["tools/test_sac1_hostile.py"] }
         }
-        inputs = ["conformance", "tools/generate_conformance.py", "tools/sac1_recover.py", "tools/test_sac1_recover.py", "tools/test_sac1_recovery_records.py"]
+        inputs = ["conformance", "tools/generate_conformance.py", "tools/sac1_recover.py", "tools/test_sac1_recover.py", "tools/test_sac1_recovery_records.py", "tools/test_sac1_hostile.py"]
     }
 
     group "dev-bins" {
@@ -174,41 +207,67 @@ output = build {
         id = "dev-test"
         description = "Run fast library unit tests across sac and sac-registry"
         depends_on = ["dev-build"]
-        shell = "RUST_TEST_THREADS=1 cargo test --locked --workspace --all-features --lib"
+        shell = "cargo test --locked --workspace --all-features --lib"
     })
     include_product build_targets_stage(BuildTargetsStage {
         id = "ci-rust"
         description = "Run workspace fmt, clippy (--all-features -D warnings), tests, and doctests"
         targets = ["rust"]
+        profile = "dev"
     })
     include_product build_targets_stage(BuildTargetsStage {
         id = "ci-matrix"
         description = "Run core-only, independent optional-feature matrix, and crate packaging checks"
         depends_on = ["ci-rust"]
         targets = ["core-only", "features", "package"]
+        profile = "dev"
     })
     include_product build_targets_stage(BuildTargetsStage {
         id = "ci-python"
         description = "Verify conformance vectors and independent Python SAC1 reference reader"
         depends_on = ["ci-rust"]
         targets = ["python"]
+        profile = "dev"
     })
     include_product build_targets_stage(BuildTargetsStage {
         id = "ci-msrv"
         description = "Verify builds against Cargo.toml minimum supported Rust version"
         depends_on = ["ci-rust"]
         targets = ["msrv"]
+        profile = "dev"
+    })
+    include_product build_targets_stage(BuildTargetsStage {
+        id = "ci-windows"
+        description = "Cross-lint and link all Windows targets via MinGW-w64"
+        depends_on = ["ci-rust"]
+        targets = ["windows"]
+        profile = "dev"
+    })
+    include_product build_targets_stage(BuildTargetsStage {
+        id = "ci-fuzz"
+        description = "Build and run a bounded ASan smoke soak across all fuzz targets"
+        depends_on = ["ci-rust"]
+        targets = ["fuzz-smoke"]
+        profile = "dev"
+    })
+    include_product build_targets_stage(BuildTargetsStage {
+        id = "ci-perf"
+        description = "Verify tools/performance benchmark crate compiles against current SAC APIs"
+        depends_on = ["ci-rust"]
+        targets = ["perf-check"]
+        profile = "dev"
     })
     include_product build_targets_stage(BuildTargetsStage {
         id = "ci-audit"
         description = "Reject dependencies with published vulnerabilities"
         depends_on = ["ci-rust"]
         targets = ["audit"]
+        profile = "dev"
     })
     include_product build_targets_stage(BuildTargetsStage {
         id = "build-release"
         description = "Build BinaryContract-verified release sac and sac-registry binaries via build.voss"
-        depends_on = ["ci-matrix", "ci-audit"]
+        depends_on = ["ci-matrix", "ci-python", "ci-msrv", "ci-windows", "ci-fuzz", "ci-perf", "ci-audit"]
         targets = ["sac", "sac-registry"]
         profile = "release"
     })
@@ -240,13 +299,13 @@ output = build {
     })
     include_product pipeline_def(PipelineDef {
         name = "ci-full"
-        description = "Complete local CI including independent Python conformance reader and MSRV"
-        stages = ["ci-rust", "ci-matrix", "ci-python", "ci-msrv"]
+        description = "Complete local CI: Rust, feature matrix, Python conformance, MSRV, Windows cross-check, fuzz smoke, and performance crate"
+        stages = ["ci-rust", "ci-matrix", "ci-python", "ci-msrv", "ci-windows", "ci-fuzz", "ci-perf"]
     })
     include_product pipeline_def(PipelineDef {
         name = "release"
-        description = "End-to-end SAC release pipeline: CI -> dependency audit -> verified release binaries -> SHA256SUMS bundle -> GitHub Release"
-        stages = ["ci-rust", "ci-matrix", "ci-audit", "build-release", "bundle-release", "publish-github"]
+        description = "End-to-end SAC release pipeline: full CI + Windows + fuzz + audit -> verified release binaries -> SHA256SUMS bundle -> GitHub Release"
+        stages = ["ci-rust", "ci-matrix", "ci-python", "ci-msrv", "ci-windows", "ci-fuzz", "ci-perf", "ci-audit", "build-release", "bundle-release", "publish-github"]
     })
 
     default ["sac"]

@@ -18,8 +18,8 @@ description: >-
 | :--- | :--- | :--- |
 | `dev` | `dev-fmt` -> `dev-build` -> `dev-test` | Fast inner-loop fmt, dev binaries, and workspace lib tests. |
 | `ci` | `ci-rust` -> `ci-matrix` | Full Rust CI: fmt, clippy, workspace tests, core-only, 6-feature matrix, and `cargo package`. |
-| `ci-full` | `ci-rust` -> `ci-matrix`, `ci-python`, `ci-msrv` | Complete local CI including independent Python conformance reader and MSRV check. |
-| `release` | `ci-rust` -> `ci-matrix`, `ci-audit` -> `build-release` -> `bundle-release` -> `publish-github` | Release binaries, `SHA256SUMS` + manifest bundle, and secret-redacted GitHub Release upload (`GH_TOKEN`). |
+| `ci-full` | `ci-rust` -> `ci-matrix`, `ci-python`, `ci-msrv`, `ci-windows`, `ci-fuzz`, `ci-perf` | Complete local CI including Python conformance, MSRV, Windows MinGW cross-check, bounded ASan fuzz soak, and `tools/performance`. |
+| `release` | `ci-rust` -> `ci-matrix`, `ci-python`, `ci-msrv`, `ci-windows`, `ci-fuzz`, `ci-perf`, `ci-audit` -> `build-release` -> `bundle-release` -> `publish-github` | Full verification gate + release binaries, `SHA256SUMS` + manifest bundle, and secret-redacted GitHub Release upload (`GH_TOKEN`). |
 
 ## Supervised dev service (`voss build dev`)
 
@@ -27,7 +27,7 @@ description: >-
 
 ## Targets (`voss build`)
 
-`sac` *(default, with `BinaryContract`)*, `sac-dev`, `sac-registry` *(with `BinaryContract`)*, `sac-registry-dev`, `dev-bins`, `rust`, `core-only`, `feature-{trust,compression,native,http,privacy-age,serde}`, `features`, `msrv`, `fuzz-build`, `package`, `python`, `audit`, `ci`.
+`sac` *(default, with `BinaryContract`)*, `sac-dev`, `sac-registry` *(with `BinaryContract`)*, `sac-registry-dev`, `dev-bins`, `rust`, `core-only`, `feature-{trust,compression,native,http,privacy-age,serde}`, `features`, `msrv`, `windows`, `fuzz-build`, `fuzz-smoke`, `perf-check`, `package`, `python`, `audit`, `ci`.
 
 ## Common commands
 
@@ -41,13 +41,12 @@ voss build affected HEAD~1 --plan
 voss build sbom --format cyclonedx --out sac.cdx.json
 voss lock audit
 SAC_BIN=$(voss build ensure sac --bin sac --format path -- --locked)
-voss remote build --auto --keep --slot sac-task -- env RUST_TEST_THREADS=1 cargo test --locked --workspace --all-features
+voss remote build --auto --keep --slot sac-task -- cargo test --locked --workspace --all-features
 voss remote close --slot sac-task
 ```
 
 ## Guardrails
 
-- Always run full store/CLI test suites with `RUST_TEST_THREADS=1` (`build.voss` sets this automatically).
 - `voss.config.voss` enforces `require_release_opt_in = true`: pass `VOSS_ALLOW_RELEASE=1` for explicit `--profile release` builds.
 - Keep `build.voss` in idiomatic Voss 1.0 (`fn`, unqualified names) and validate edits with `voss build --plan --json` and `voss build pipeline list`.
 - For wire-format changes, update `specs/`, regenerate `conformance/`, run `voss build python`, and update `CHANGELOG.md`.

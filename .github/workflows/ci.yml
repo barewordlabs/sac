@@ -1,0 +1,140 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-native:
+    name: Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo fmt --all --check
+      - name: Clippy (all targets, all features)
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Test workspace (all features)
+        run: cargo test --locked --workspace --all-features --lib --bins --tests --examples
+      - name: Doctests (all features)
+        run: cargo test --locked --workspace --all-features --doc
+      - name: Rustdoc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps --workspace --all-features
+
+  feature-matrix:
+    name: Core-only, feature matrix, package & perf crate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Core-only clippy and tests
+        run: |
+          cargo clippy --locked --all-targets --no-default-features -- -D warnings
+          cargo test --locked --no-default-features --lib --bins --tests --examples
+          cargo test --locked --no-default-features --doc
+      - name: Individual optional feature matrix
+        run: |
+          for feature in trust compression native http privacy-age serde; do
+            echo "::group::feature=$feature"
+            cargo test --locked --no-default-features --features "$feature" --lib --bins --tests --examples
+            cargo test --locked --no-default-features --features "$feature" --doc
+            echo "::endgroup::"
+          done
+      - name: Check tools/performance crate
+        run: cargo check --manifest-path tools/performance/Cargo.toml --locked
+      - name: Package crate
+        run: |
+          cargo package --locked --all-features
+          cargo package --list --all-features
+
+  msrv:
+    name: MSRV (1.90.0)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Build core-only and workspace (all features)
+        run: |
+          cargo build --locked --no-default-features
+          cargo build --locked --workspace --all-features
+
+  python-conformance:
+    name: Independent Python conformance reader
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python dependencies
+        run: python3 -m pip install -r tools/sac1-requirements.txt
+      - name: Build sac CLI
+        run: cargo build --locked --bin sac
+      - name: Run conformance check and Python reader suites
+        env:
+          SAC_TEST_BINARY: ${{ github.workspace }}/target/debug/sac
+          SAC_REQUIRE_NATIVE: "1"
+        run: |
+          python3 tools/generate_conformance.py --check
+          python3 tools/test_sac1_recover.py
+          python3 tools/test_sac1_recovery_records.py
+          python3 tools/test_sac1_hostile.py
+
+  fuzz-smoke:
+    name: Fuzz build & ASan smoke soak (all 8 targets)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            fuzz -> fuzz/target
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Build and smoke-fuzz all targets
+        env:
+          FUZZ_RUNS: "1000"
+          FUZZ_MAX_SECONDS: "20"
+        run: sh tools/fuzz_smoke.sh
+
+  security-audit:
+    name: Dependency security audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit Cargo.lock
+        run: cargo audit

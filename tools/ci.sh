@@ -13,7 +13,6 @@
 #   CARGO   cargo command for the ordinary jobs (default: cargo)
 #   PYTHON  Python 3 interpreter with the packages in
 #           tools/sac1-requirements.txt (default: python3)
-#   RUST_TEST_THREADS  test threads in each test program (default: 1)
 set -u
 
 cd "$(dirname "$0")/.." || exit 2
@@ -21,13 +20,7 @@ cd "$(dirname "$0")/.." || exit 2
 CARGO="${CARGO:-cargo}"
 PYTHON="${PYTHON:-python3}"
 
-# Run the tests of each test program on one thread. Some tests start a child
-# process. For a short time, the new child holds a copy of each file lock that
-# the test program has open. A parallel test that closes a store and opens it
-# again in that time gets a Busy error. The time is long on a loaded computer.
-RUST_TEST_THREADS="${RUST_TEST_THREADS:-1}"
-export RUST_TEST_THREADS
-ALL_JOBS="rust core-only features msrv fuzz-build package python audit"
+ALL_JOBS="rust core-only features msrv fuzz-build fuzz-smoke perf-check package python windows audit"
 FEATURES="trust compression native http privacy-age serde"
 LOGS="target/ci"
 
@@ -38,7 +31,10 @@ describe() {
         features) echo "tests with each optional feature alone" ;;
         msrv) echo "build with the minimum supported Rust version" ;;
         fuzz-build) echo "build the fuzz targets (nightly, cargo-fuzz)" ;;
+        fuzz-smoke) echo "build and run a bounded ASan soak across all fuzz targets" ;;
+        perf-check) echo "check the tools/performance benchmark crate" ;;
         package) echo "build and list the crate package" ;;
+        windows) echo "lint and link the Windows build (MinGW-w64)" ;;
         audit) echo "dependencies with published advisories (cargo-audit, network)" ;;
         python) echo "independent Python reader and conformance vectors" ;;
         *) return 1 ;;
@@ -55,7 +51,8 @@ job_rust() {
     step $CARGO fmt --all --check &&
         step $CARGO clippy --workspace --all-targets --all-features -- -D warnings &&
         step $CARGO test --workspace --all-features --lib --bins --tests --examples &&
-        step $CARGO test --workspace --all-features --doc
+        step $CARGO test --workspace --all-features --doc &&
+        step env RUSTDOCFLAGS="-D warnings" $CARGO doc --no-deps --workspace --all-features
 }
 
 job_core_only() {
@@ -99,6 +96,30 @@ job_fuzz_build() {
     step cargo +nightly fuzz build --dev
 }
 
+job_fuzz_smoke() {
+    step sh tools/fuzz_smoke.sh
+}
+
+job_perf_check() {
+    step $CARGO check --manifest-path tools/performance/Cargo.toml --locked
+}
+
+job_windows() {
+    if ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+        echo "The MinGW-w64 linker is not installed. Install it with:"
+        echo "  brew install mingw-w64 (macOS) or apt install gcc-mingw-w64-x86-64 (Debian)"
+        return 1
+    fi
+    if ! rustup target list --installed | grep -q x86_64-pc-windows-gnu; then
+        echo "The Rust target is not installed. Install it with:"
+        echo "  rustup target add x86_64-pc-windows-gnu"
+        return 1
+    fi
+    export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
+    step $CARGO clippy --target x86_64-pc-windows-gnu --workspace --all-features --all-targets -- -D warnings &&
+        step $CARGO test --no-run --target x86_64-pc-windows-gnu --workspace --all-features --lib --bins --tests
+}
+
 # --allow-dirty lets the job run on a working tree with uncommitted changes.
 job_package() {
     step $CARGO package --all-features --allow-dirty &&
@@ -120,9 +141,15 @@ job_python() {
         echo "  $PYTHON -m pip install -r tools/sac1-requirements.txt"
         return 1
     fi
+    native_bin="${SAC_TEST_BINARY:-}"
+    if [ -z "$native_bin" ]; then
+        step $CARGO build --locked --bin sac || return 1
+        native_bin="$PWD/target/debug/sac"
+    fi
     step $PYTHON tools/generate_conformance.py --check &&
-        step $PYTHON tools/test_sac1_recover.py &&
-        step $PYTHON tools/test_sac1_recovery_records.py
+        step env SAC_TEST_BINARY="$native_bin" SAC_REQUIRE_NATIVE=1 $PYTHON tools/test_sac1_recover.py &&
+        step env SAC_TEST_BINARY="$native_bin" SAC_REQUIRE_NATIVE=1 $PYTHON tools/test_sac1_recovery_records.py &&
+        step env SAC_TEST_BINARY="$native_bin" SAC_REQUIRE_NATIVE=1 $PYTHON tools/test_sac1_hostile.py
 }
 
 if [ "${1:-}" = "--list" ]; then

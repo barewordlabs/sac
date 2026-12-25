@@ -2,9 +2,57 @@
 
 ## Unreleased — 0.2.0 prerelease
 
-- Add the optional [SAC Registry](registry/README.md) companion, `sac registry`.
-  It publishes sealed archives under exact names to a local directory, an HTTP
-  service or an OCI registry, and shares storage between versions.
+- Extend `MemtableStore`:
+  - Add `snapshot`, a consistent view with `get`, `iter`, `range` and `prefix` in
+    key order. It does not hold up writers and can outlive the store.
+  - Add `compact`, which shrinks the file while the store is in use, and
+    `file_bytes` and `compactions` in the statistics.
+  - Open a store in the same time for any number of keys. **Breaking:** for this,
+    checkpoints record their totals, and earlier builds refuse such stores. Stores
+    without totals still open. Opening no longer reads the whole directory;
+    `MemtableSnapshot::verify` does.
+  - Fix writers that never returned if a checkpoint failed while their group
+    commit was flushed.
+  - Fix checkpoints with many deletions. They wrote every directory page again for
+    each deleted key: deleting 50,000 of 100,000 keys added 1.7 GB to the file.
+    Deletions now go through the same batches as changed values.
+
+- Add `ArchiveBuilder::remove_files_batch`, which removes up to 512 files and
+  writes each directory page once.
+
+- Write the edits of a `LiveMap` together. They wait in at most 8 MiB of memory
+  until a snapshot, a publication or a full buffer. 20,000 small edits before one
+  publication write 1 MB instead of 51 MB. The result has the same identity.
+
+- Restore the intact files of a damaged archive with `--skip-damaged`, for
+  `extract`, `unpack` and `recover`, and with `ArchiveReader::survey_damage`,
+  `extract_undamaged` and `extract_tree_undamaged`. Without it, the error now names
+  the damaged files.
+
+- Make `sac registry` report captured errors as JSON, as every other `sac` command
+  does. The `sac-registry` executable itself still writes text without `--json`.
+  Both `keygen` commands take the new file as an argument or with `--output`.
+
+- Add 67 conformance vectors with correct hashes and one broken rule each, a test
+  that compares the Rust and the Python reader on damaged graphs, and the fuzz
+  target `hostile_graph`.
+
+- Add key deletion (`LiveMap::remove`, wire tag `254` tombstone in
+  `org.sac.experimental.bucket-trie`), streaming `LiveMapReader::visit_keys` /
+  `visit_entries` / `len` / `is_empty`, and configurable `LiveMapOptions`; add
+  `indexed_table::StoreIndexedTable` for reading `sac.indexed_table.v1` from any
+  `ObjectStore`; add built-in `ProfileValidator` implementations for all
+  first-party profiles (`sac.recovery.v1`, `sac.indexed_table.v1`,
+  `sac.live-map.v1`, `sac.memtable.v2`/v1) wired into `sac inspect --validate-profiles`;
+  add standalone `sac keygen`, `sac sign`, `sac verify --trust-key`/`--purpose`,
+  `sac registry unpack`, `--option=value` parsing, and unbounded streaming
+  `sac read --offset` ranges.
+
+- Add the optional [SAC Registry](registry/README.md), `sac registry`. It publishes
+  directories and sealed archives under names that never change.
+  - `--registry` takes a directory, the URL of a server or an `oci://` repository,
+    and every command works in the same way with each. `copy` transfers releases
+    between any two, with their signatures and only what the other one lacks.
   - Archives are stored in content-defined chunks with position-independent
     locators, instead of one file per frame. A publication needs a constant
     number of device flushes. The frame limit is 10,000,000, up from 100,000.
@@ -12,14 +60,67 @@
   - Publishers sign releases with Ed25519 keys (`keygen`, `publish --key`). A
     registry can give names to keys (`publishers`), and readers can require keys
     without trusting the registry (`--trust`, `--trust-key`).
-  - Add `read`, `delete`, `gc`, `verify` and catalog pages. Publishing an archive
-    again repairs damaged or missing storage.
+  - Add `read`, `files`, `extract`, `delete`, `gc`, `verify` and catalog pages.
+    Publishing an archive again repairs damaged or missing storage.
   - The server separates read and write tokens, supports public reading, and
-    reports health and structured errors. Stalled clients no longer block others.
-    Long validations continue in the background.
-  - The HTTP client transfers in parallel, retries, and resumes downloads.
-  - The OCI client exchanges and renews tokens, uses Docker logins, follows
-    storage redirects without credentials, and can use tags on any registry.
+    reports health, Prometheus metrics and structured errors. Stalled clients do
+    not block others. Long validations continue in the background.
+  - Transfers run in parallel, retry and resume. Reading a large file or a long
+    listing from a distance needs few round trips.
+  - `sac_registry::Connection` is the same for Rust programs, and `Backend` keeps
+    releases in a place of one's own.
+
+- Make the commands readable for people. `sac` and `sac registry` now write text
+  to a terminal, show the progress of long operations and explain each command
+  with `--help`. Captured results are the same JSON as before, and `--json`
+  selects JSON at a terminal.
+  - Errors name the file or release and say what to do. A path that an archive
+    does not have is `NotFound`, no longer `Integrity` with "corrupt SAC1".
+    `ArchiveReader` reports it as `Error::Io` with `ErrorKind::NotFound` and the
+    cause `resources::NoSuchResource`.
+  - `pack` and `compact` can report their result with `--json`.
+  - A closed output, such as that of `sac list archive.sac | head`, is no error.
+  - `HttpSource` repeats a request after a lost connection or a temporary status,
+    for the same version of the archive and within `max_wire_bytes`.
+
+- Fix `Busy` from opening a store that was just closed, in an application that
+  starts processes from another thread. A starting process holds copies of all
+  descriptors, and with them the locks of the closed store. Stores, readers and
+  same-file maintenance now unlock explicitly instead of only closing the file.
+
+- Fix `NativeStore::compact` failing with `Limit("compaction pause or elapsed
+  work")` on a slow or busy disk. The 100 ms pause limit is for a cutover that
+  keeps writers waiting, and `compact` has none. Its limit of 120 seconds stays.
+
+- Stop using `~/.sac-native`. Readers of a live file now register with locks on
+  the file itself, which the system ends when a program stops or is killed. Before,
+  every live file that was ever opened left a directory there. What earlier builds
+  left goes away by itself while SAC is in use, and then the directory does too.
+
+- Keep the journal of an in-place compaction inside the file. An interrupted
+  compaction now completes after the file was moved or copied and through a hard
+  link, and when the file is opened to read it. Earlier versions and other readers
+  reject the file until then. In-place compaction also needs fewer flushes.
+
+- Open an existing store for writing without a lock file, except on Windows. The
+  `.sac1-publication-*.lock` file of a new store goes when its writer closes.
+  Before, one stayed beside every store, and one more after each compaction.
+
+- Fix a store that failed with `Busy`, and stayed unusable until it was opened
+  again, when it reused space after `reclaim_online` while a reader validated the
+  file. It now appends instead.
+
+- `extract` and `unpack` work on Windows. `privacy-wrap`, `privacy-open` and
+  `recovery embed` no longer fail there after writing their output.
+
+- `verify`, `extract`, `unpack` and `compact` check sealed archives on all
+  processors and show how far they are. `decoded_bytes` of `verify` counts each
+  object once, and no longer twice.
+
+- Add `sac completions bash|zsh|fish`, which completes commands, options and file
+  names on Tab, also those of `sac registry`.
+
+- Document every public item of both crates.
 
 - Add `NativeReader::validate_sealed`, which authenticates every frame of a sealed
   archive on several threads, `ArchiveReader::verify_commit_namespace` for the

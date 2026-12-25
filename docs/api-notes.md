@@ -30,9 +30,30 @@ Call `validate(store, validators, &limits)` with a slice of caller-selected
 `ProfileValidator` implementations for independent per-profile reports. A matching
 owner receives the bound root. An unknown owner stays unchecked, and an unsupported
 version or required feature is reported separately from an invalid payload.
-Resource limits and I/O failures return an operation error. The built-in
-`sac::v1::metadata::MetadataValidator` checks the flat key directory and every CBOR
-value. Profile reports apply to this snapshot and do not establish publisher trust.
+Validators that own a required core-scoped capability (such as `sac.live-map`)
+declare it via `ProfileValidator::supports_core_feature`. Resource limits and
+I/O failures return an operation error. Six built-in validators ship in the crate:
+`sac::v1::metadata::MetadataValidator`, `sac::recovery::embedded::RecoveryValidator`,
+`sac::indexed_table::IndexedTableValidator`, `sac::resources::live_map::LiveMapValidator`,
+`sac::v1::native::MemtableValidator`, and `sac::v1::native::MemtableV1Validator`.
+Profile reports apply to this snapshot and do not establish publisher trust.
+
+## Indexed tables, live maps and streaming reads
+
+`sac::indexed_table::IndexedTable` reads `sac.indexed_table.v1` (radix and dense
+layouts) with zero-copy mapped frame views over `PositionalStore`, while
+`StoreIndexedTable` reads the same layouts from any `ObjectStore` (`NativeReader`,
+`NativeStore`, `MemoryStore`). Both provide point lookup (`.get(key, limits)`),
+sorted batch lookup (`.visit(keys, limits, ...)`), pruned range scans
+(`.visit_range(start..=end, limits, ...)`), and eager `.prepare(limits)`.
+
+`sac::LiveMap` supports updates (`set`), deletions via tombstones (`remove`),
+configurable logical bounds (`LiveMapOptions`, `with_options`, `open_with_options`),
+and streaming read traversal (`LiveMapReader::{get, len, is_empty, visit_keys, visit_entries}`)
+without materializing the entire map. `ArchiveReader::read_range_to` streams
+arbitrary byte ranges directly to any `std::io::Write`, and
+`pack_snapshot_with_options` allows preserving authenticated source encodings
+when sealing.
 
 ## Write buffering
 
@@ -79,8 +100,12 @@ existing 8 KiB output scratch bound. Prefixes, keys that fit and small values
 interruptions are completed before the full WAL synchronization; other
 platforms retain bounded buffered output.
 
-Single writes also synchronize the WAL before returning. Use `write_batch` to
-amortize that barrier across up to 1,024 mutations. Keys may be empty or contain
+Single writes also synchronize the WAL before returning. Concurrent writers are
+coalesced by a leader-follower group commit that writes each batch as its own
+checksummed WAL record with sequential numbering under one durability barrier,
+while uncontended single-thread writers take a zero-scaffolding fast path. Use
+`write_batch` to amortize that barrier across up to 1,024 mutations from one
+thread. Keys may be empty or contain
 arbitrary bytes, up to 2,047 bytes; duplicate keys in one batch use the last
 mutation. Value size is configurable up to 8 MiB. Overlay hits and tombstones
 take precedence over the last checkpoint.
@@ -106,6 +131,35 @@ queue of immutable generations. Capacity exhaustion applies bounded backpressure
 `flush()` waits until the worker has durably published and retired records through
 all batches accepted before the call. Later writes can continue and may remain
 in the active table when it returns.
+
+`snapshot()` returns a `MemtableSnapshot`: every change up to one moment and none
+after it. It does not hold up writers, checkpoints or compaction, and can outlive
+the store. `iter()`, `range(start..end)` and `prefix(bytes)` visit keys in
+ascending order and read only the pages that they reach; `get`, `len` and
+`logical_bytes` answer for the same moment. `verify()` checks the whole
+checkpoint below it, which `open` does not do: opening takes the same time for
+any number of keys, and each read authenticates the pages that it uses.
+
+```rust,no_run
+# fn example(store: &sac::MemtableStore) -> sac::Result<()> {
+let snapshot = store.snapshot()?;
+for row in snapshot.prefix(b"analysis/") {
+    let (key, value) = row?;
+    println!("{} has {} bytes", String::from_utf8_lossy(&key), value.len());
+}
+// Each checkpoint adds to the file. This drops what newer ones replaced.
+let statistics = store.statistics()?;
+if statistics.file_bytes > 4 * statistics.logical_bytes + (64 << 20) {
+    store.compact()?;
+}
+# Ok(())
+# }
+```
+
+`compact()` replaces the file while the store is in use. Writes wait only while
+the finished copy is flushed and renamed, or if checkpoints outrun the copy and
+the memory limit fills up during a second one. It needs disk space for the new
+file, and snapshots keep the old one until they are dropped.
 
 `statistics` exposes combined pending bytes/entries, active/immutable charges,
 immutable entry count, flush activity, admission waits, WAL bytes, accepted/checkpoint
@@ -514,7 +568,9 @@ during catch-up. The usual allowance is five percent of the candidate record
 bytes. A replacement can retain up to 16 MiB under the savings allowance,
 which uses half the estimated net space savings before publication.
 `CompactionBudget::max_garbage_bytes` caps both allowances. Catch-up work
-and cutover still use their separate byte and time limits.
+and cutover still use their separate byte and time limits. `NativeStore::compact`
+keeps other writers out from start to finish, so only `max_elapsed` limits its
+time and a slow disk does not make it discard a finished copy.
 
 ## HTTP range reads
 
@@ -586,6 +642,21 @@ dependencies through strong child edges. Allocation budgets are operational
 limits. Repacking preserves canonical graph identity; rebuilding the same file
 bytes under different chunking or metadata may produce a different snapshot.
 
+## Batches of directory edits
+
+`ArchiveBuilder::set_files_batch` and `remove_files_batch` take up to 512 sorted
+paths and write each directory page that they touch once. One call for each file
+writes its whole directory route every time. `remove_files_batch` returns how many
+of its paths there were, and skips the others.
+
+## Damaged archives
+
+`ArchiveReader::verify` stops at the first damaged part. `survey_damage` reads on
+and lists every damaged file, and every directory with a damaged part of its list
+of names. `extract_undamaged` and `extract_tree_undamaged` take that survey and
+write everything else. They fail if they meet damage that the survey does not
+have. A limit or a feature that this build lacks is an error, not damage.
+
 ## Live flat maps
 
 `LiveMap` and `LiveMapReader` expose the bucketed authenticated delta as a
@@ -603,7 +674,9 @@ let exported = map.checkpoint(store)?; // incremental merge, ordinary resource s
 ```
 
 Opening authenticates the complete bounded view. Keep the editor instead of
-reopening per edit. Checkpoint and publication cadence are application choices;
+reopening per edit. Edits wait in up to 8 MiB of memory and are written together
+by a snapshot, a publication or a full buffer, so many edits for each publication
+cost far less than one publication for each edit. Checkpoint and publication cadence are application choices;
 `set` alone does not acknowledge durability. A reader holds an immutable view;
 use a native pin when the backing generation may be replaced. Reopen the
 editor with `store.live_map()` after native compaction or another physical
