@@ -69,13 +69,37 @@ struct Walk<'w, 'a, S: ObjectStore + ?Sized, V, D> {
     visitor: &'w mut V,
     damaged: &'w mut D,
 }
+struct DamageFrame {
+    page: std::sync::Arc<CanonicalObject>,
+    offset: usize,
+    remaining: usize,
+    kind: DamageFrameKind,
+}
+
+enum DamageFrameKind {
+    Leaf {
+        pop_path_on_resume: bool,
+    },
+    Branch {
+        root: ObjectRef,
+        depth: usize,
+        height: u64,
+        lower: Option<Vec<u8>>,
+    },
+}
+
 impl<S, V, D> Walk<'_, '_, S, V, D>
 where
     S: ObjectStore + ?Sized,
     V: FnMut(&BorrowedPath, EntryView<'_>, &mut Budget) -> Result<()>,
     D: FnMut(&BorrowedPath, Error) -> Result<()>,
 {
-    fn page(&mut self, root: ObjectRef, bounds: Bounds<'_>, depth: usize) -> Result<()> {
+    fn open_page(
+        &mut self,
+        root: ObjectRef,
+        bounds: Bounds<'_>,
+        depth: usize,
+    ) -> Result<Option<DamageFrame>> {
         self.budget.depth(depth)?;
         self.budget.edge()?;
         let page = match self
@@ -84,59 +108,145 @@ where
             .and_then(|page| check_page(&page, bounds).map(|()| page))
         {
             Ok(page) => page,
-            Err(error) if is_damage(&error) => return (self.damaged)(&self.path, error),
+            Err(error) if is_damage(&error) => {
+                (self.damaged)(&self.path, error)?;
+                return Ok(None);
+            }
             Err(error) => return Err(error),
         };
         let body = cbor_view::admitted(&page.bytes)?;
-        if page.kind == 3 {
-            for row in body.array()? {
-                let object = page.as_ref().into();
-                self.entry(EntryView { object, row: row? })?;
-            }
-            return Ok(());
-        }
-        let [height, rows] = body.fields()?;
-        let height = height.uint()?;
-        let mut lower = bounds.lower;
-        for row in rows.array()? {
-            let [upper, child] = row?.fields()?;
-            let upper = upper.bytes()?;
-            let child = usize::try_from(child.uint()?)
-                .ok()
-                .and_then(|index| page.children.get(index))
-                .ok_or_else(|| corrupt("child index"))?;
-            self.budget.check_reference(root, *child)?;
-            let bounds = Bounds {
-                height: Some(height - 1),
-                lower,
-                upper: Some(upper),
-            };
-            self.page(*child, bounds, depth + 1)?;
-            lower = Some(upper);
-        }
-        Ok(())
+        let (offset, remaining, kind) = if page.kind == 3 {
+            let rows = body.array()?;
+            let offset = page.bytes.len() - rows.remaining_bytes().len();
+            let remaining = rows.len();
+            (
+                offset,
+                remaining,
+                DamageFrameKind::Leaf {
+                    pop_path_on_resume: false,
+                },
+            )
+        } else {
+            let [height, rows] = body.fields()?;
+            let height = height.uint()?;
+            let rows = rows.array()?;
+            let offset = page.bytes.len() - rows.remaining_bytes().len();
+            let remaining = rows.len();
+            (
+                offset,
+                remaining,
+                DamageFrameKind::Branch {
+                    root,
+                    depth,
+                    height,
+                    lower: bounds.lower.map(<[u8]>::to_vec),
+                },
+            )
+        };
+        Ok(Some(DamageFrame {
+            page,
+            offset,
+            remaining,
+            kind,
+        }))
     }
 
-    fn entry(&mut self, entry: EntryView<'_>) -> Result<()> {
-        let [name, kind, _, value] = entry.fields()?;
-        let (logical, child) = match kind.uint()? {
-            0 => (value.fields::<3>()?[0].uint()?, None),
-            1 => (0, Some(entry.child(value)?)),
-            2 => (0, None),
-            _ => return Err(corrupt("directory type")),
+    fn page(&mut self, root: ObjectRef, bounds: Bounds<'_>, depth: usize) -> Result<()> {
+        let Some(initial) = self.open_page(root, bounds, depth)? else {
+            return Ok(());
         };
-        self.path.push(name.bytes()?);
-        if self.reserve {
-            self.budget.entry(logical)?;
+        let mut stack = vec![initial];
+        while let Some(frame) = stack.last_mut() {
+            match &mut frame.kind {
+                DamageFrameKind::Leaf { pop_path_on_resume } => {
+                    if *pop_path_on_resume {
+                        self.path.pop();
+                        *pop_path_on_resume = false;
+                    }
+                    if frame.remaining == 0 {
+                        stack.pop();
+                        continue;
+                    }
+                    let mut iter = cbor_view::Items::from_raw(
+                        &frame.page.bytes[frame.offset..],
+                        frame.remaining,
+                    );
+                    let row = iter.next().expect("remaining > 0")?;
+                    frame.offset = frame.page.bytes.len() - iter.remaining_bytes().len();
+                    frame.remaining = iter.len();
+                    let entry = EntryView {
+                        object: frame.page.as_ref().into(),
+                        row,
+                    };
+                    let [name, kind, _, value] = entry.fields()?;
+                    let (logical, child) = match kind.uint()? {
+                        0 => (value.fields::<3>()?[0].uint()?, None),
+                        1 => (0, Some(entry.child(value)?)),
+                        2 => (0, None),
+                        _ => return Err(corrupt("directory type")),
+                    };
+                    self.path.push(name.bytes()?);
+                    if self.reserve {
+                        self.budget.entry(logical)?;
+                    }
+                    (self.visitor)(&self.path, entry, self.budget)?;
+                    if let Some(child) = child {
+                        self.budget.depth(self.path.len())?;
+                        self.budget
+                            .memory((self.path.len() + 1).saturating_mul(DIRECTORY_LEAF_LIMIT))?;
+                        if let Some(child_frame) = self.open_page(child, Bounds::default(), 0)? {
+                            *pop_path_on_resume = true;
+                            stack.push(child_frame);
+                        } else {
+                            self.path.pop();
+                        }
+                    } else {
+                        self.path.pop();
+                    }
+                }
+                DamageFrameKind::Branch {
+                    root,
+                    depth,
+                    height,
+                    lower,
+                } => {
+                    if frame.remaining == 0 {
+                        stack.pop();
+                        continue;
+                    }
+                    let mut iter = cbor_view::Items::from_raw(
+                        &frame.page.bytes[frame.offset..],
+                        frame.remaining,
+                    );
+                    let row = iter.next().expect("remaining > 0")?;
+                    frame.offset = frame.page.bytes.len() - iter.remaining_bytes().len();
+                    frame.remaining = iter.len();
+                    let [upper, child] = row.fields()?;
+                    let upper = upper.bytes()?;
+                    let child = *usize::try_from(child.uint()?)
+                        .ok()
+                        .and_then(|index| frame.page.children.get(index))
+                        .ok_or_else(|| corrupt("child index"))?;
+                    self.budget.check_reference(*root, child)?;
+                    let bounds = Bounds {
+                        height: Some(*height - 1),
+                        lower: lower.as_deref(),
+                        upper: Some(upper),
+                    };
+                    let next = self.open_page(child, bounds, *depth + 1)?;
+                    match lower {
+                        Some(buf) => {
+                            buf.clear();
+                            buf.extend_from_slice(upper);
+                        }
+                        None => *lower = Some(upper.to_vec()),
+                    }
+                    if let Some(next) = next {
+                        stack.push(next);
+                    }
+                }
+            }
         }
-        (self.visitor)(&self.path, entry, self.budget)?;
-        if let Some(child) = child {
-            self.budget.depth(self.path.len())?;
-            self.budget
-                .memory((self.path.len() + 1).saturating_mul(DIRECTORY_LEAF_LIMIT))?;
-            self.page(child, Bounds::default(), 0)?;
-        }
-        self.path.pop();
         Ok(())
     }
 }

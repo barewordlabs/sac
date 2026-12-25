@@ -488,30 +488,62 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveReader<'a, S> {
         reserve: bool,
         visitor: &mut F,
     ) -> Result<()> {
-        budget.depth(path.len())?;
-        // Each active level borrows at most one canonical directory page (<= 128 KiB).
-        budget.memory((path.len() + 1).saturating_mul(DIRECTORY_LEAF_LIMIT))?;
-        self.walk_directory_view(root, None, None, None, budget, 0, &mut |entry, budget| {
-            let [name, kind, _, value] = entry.fields()?;
-            let name = name.bytes()?;
-            let kind = kind.uint()?;
-            let (logical, child) = match kind {
-                0 => (value.fields::<3>()?[0].uint()?, None),
-                1 => (0, Some(entry.child(value)?)),
-                2 => (0, None),
-                _ => return Err(corrupt("directory type")),
-            };
-            path.push(name);
-            if reserve {
-                budget.entry(logical)?;
+        let mut stack = vec![self.open_dir_node(root, path.len(), 0, None, None, None, budget)?];
+        while let Some(frame) = stack.last_mut() {
+            match &mut frame.kind {
+                DirNodeKind::Leaf { pop_path_on_resume } => {
+                    if *pop_path_on_resume {
+                        path.pop();
+                        *pop_path_on_resume = false;
+                    }
+                    if frame.remaining == 0 {
+                        stack.pop();
+                        continue;
+                    }
+                    let mut iter = crate::v1::cbor_view::Items::from_raw(
+                        &frame.object.bytes[frame.offset..],
+                        frame.remaining,
+                    );
+                    let row = iter.next().expect("remaining > 0")?;
+                    frame.offset = frame.object.bytes.len() - iter.remaining_bytes().len();
+                    frame.remaining = iter.len();
+                    let entry = super::pages::EntryView {
+                        object: frame.object.as_ref().into(),
+                        row,
+                    };
+                    let [name, kind, _, value] = entry.fields()?;
+                    let name = name.bytes()?;
+                    let kind = kind.uint()?;
+                    let (logical, child) = match kind {
+                        0 => (value.fields::<3>()?[0].uint()?, None),
+                        1 => (0, Some(entry.child(value)?)),
+                        2 => (0, None),
+                        _ => return Err(corrupt("directory type")),
+                    };
+                    path.push(name);
+                    if reserve {
+                        budget.entry(logical)?;
+                    }
+                    visitor(path, entry, budget)?;
+                    if let Some(child) = child {
+                        *pop_path_on_resume = true;
+                        let next =
+                            self.open_dir_node(child, path.len(), 0, None, None, None, budget)?;
+                        stack.push(next);
+                    } else {
+                        path.pop();
+                    }
+                }
+                DirNodeKind::Branch { .. } => {
+                    if let Some(next) = self.step_dir_branch(frame, budget)? {
+                        stack.push(next);
+                    } else {
+                        stack.pop();
+                    }
+                }
             }
-            visitor(path, entry, budget)?;
-            if let Some(child) = child {
-                self.visit_tree_views(child, path, budget, reserve, visitor)?;
-            }
-            path.pop();
-            Ok(())
-        })
+        }
+        Ok(())
     }
     /// Validate the root directory in a single borrowed pass, invoking `visitor`
     /// on each authenticated entry row without allocating owned `Entry` values.
@@ -585,28 +617,220 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveReader<'a, S> {
         reserve: bool,
         visitor: &mut F,
     ) -> Result<()> {
-        budget.depth(path.len())?;
-        budget.memory((path.len() + 1).saturating_mul(DIRECTORY_LEAF_LIMIT))?;
-        self.walk_directory(root, None, None, None, budget, 0, &mut |entry, budget| {
-            path.push(entry.name.clone());
-            let logical = match &entry.data {
-                EntryData::File { length, .. } => *length,
-                _ => 0,
-            };
-            if reserve {
-                budget.entry(logical)?;
+        let mut stack = vec![self.open_dir_node(root, path.len(), 0, None, None, None, budget)?];
+        while let Some(frame) = stack.last_mut() {
+            match &mut frame.kind {
+                DirNodeKind::Leaf { pop_path_on_resume } => {
+                    if *pop_path_on_resume {
+                        path.pop();
+                        *pop_path_on_resume = false;
+                    }
+                    if frame.remaining == 0 {
+                        stack.pop();
+                        continue;
+                    }
+                    let mut iter = crate::v1::cbor_view::Items::from_raw(
+                        &frame.object.bytes[frame.offset..],
+                        frame.remaining,
+                    );
+                    let row = iter.next().expect("remaining > 0")?;
+                    frame.offset = frame.object.bytes.len() - iter.remaining_bytes().len();
+                    frame.remaining = iter.len();
+                    let entry = super::pages::EntryView {
+                        object: frame.object.as_ref().into(),
+                        row,
+                    }
+                    .owned()?;
+                    path.push(entry.name.clone());
+                    let logical = match &entry.data {
+                        EntryData::File { length, .. } => *length,
+                        _ => 0,
+                    };
+                    if reserve {
+                        budget.entry(logical)?;
+                    }
+                    let child = match &entry.data {
+                        EntryData::Directory(child) => Some(*child),
+                        _ => None,
+                    };
+                    visitor(path, entry, budget)?;
+                    if let Some(child) = child {
+                        *pop_path_on_resume = true;
+                        let next =
+                            self.open_dir_node(child, path.len(), 0, None, None, None, budget)?;
+                        stack.push(next);
+                    } else {
+                        path.pop();
+                    }
+                }
+                DirNodeKind::Branch { .. } => {
+                    if let Some(next) = self.step_dir_branch(frame, budget)? {
+                        stack.push(next);
+                    } else {
+                        stack.pop();
+                    }
+                }
             }
-            let child = match &entry.data {
-                EntryData::Directory(child) => Some(*child),
-                _ => None,
-            };
-            visitor(path, entry, budget)?;
-            if let Some(child) = child {
-                self.visit_tree(child, path, budget, reserve, visitor)?;
+        }
+        Ok(())
+    }
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "iterative directory node opening carries explicit inherited geometry and one budget"
+    )]
+    fn open_dir_node(
+        &self,
+        root: ObjectRef,
+        dir_depth: usize,
+        tree_depth: usize,
+        expected_height: Option<u64>,
+        lower: Option<&[u8]>,
+        upper: Option<&[u8]>,
+        budget: &mut Budget,
+    ) -> Result<DirNodeFrame> {
+        if tree_depth == 0 {
+            budget.depth(dir_depth)?;
+            budget.memory((dir_depth + 1).saturating_mul(DIRECTORY_LEAF_LIMIT))?;
+        }
+        budget.depth(tree_depth)?;
+        budget.edge()?;
+        let object = budget.get(self.store, root)?;
+        if object.version != 1 {
+            return Err(Error::Unsupported("directory schema".into()));
+        }
+        let view: super::super::ObjectView<'_> = object.as_ref().into();
+        if view.canonical_len()
+            > if object.kind == 3 {
+                DIRECTORY_LEAF_LIMIT
+            } else {
+                PAGE_LIMIT
             }
-            path.pop();
-            Ok(())
+        {
+            return Err(Error::Limit("directory page bytes"));
+        }
+        let body = crate::v1::cbor_view::admitted(&object.bytes)?;
+        let (offset, remaining, kind) = match object.kind {
+            3 => {
+                if expected_height.is_some_and(|height| height != 0) {
+                    return Err(corrupt("directory height mismatch"));
+                }
+                if lower.is_some() || upper.is_some() {
+                    let mut rows = body.array()?;
+                    let first = rows.next().ok_or_else(|| corrupt("empty branch child"))??;
+                    let last = rows.last().transpose()?.unwrap_or(first);
+                    let first_key = first.first_field(4)?.bytes()?;
+                    let last_key = last.first_field(4)?.bytes()?;
+                    if lower.is_some_and(|bound| first_key <= bound)
+                        || upper.is_some_and(|bound| last_key != bound)
+                    {
+                        return Err(corrupt("directory leaf interval mismatch"));
+                    }
+                }
+                let rows = body.array()?;
+                let offset = object.bytes.len() - rows.remaining_bytes().len();
+                let remaining = rows.len();
+                (
+                    offset,
+                    remaining,
+                    DirNodeKind::Leaf {
+                        pop_path_on_resume: false,
+                    },
+                )
+            }
+            4 => {
+                let [height, rows] = body.fields()?;
+                let height = height.uint()?;
+                if expected_height.is_some_and(|expected| expected != height) {
+                    return Err(corrupt("directory branch height mismatch"));
+                }
+                let mut bounds = rows.array()?;
+                let first = bounds
+                    .next()
+                    .ok_or_else(|| corrupt("empty branch child"))??;
+                let last = bounds.last().transpose()?.unwrap_or(first);
+                let first_key = first.first_field(2)?.bytes()?;
+                let last_key = last.first_field(2)?.bytes()?;
+                if upper.is_some_and(|bound| last_key != bound)
+                    || lower.is_some_and(|bound| first_key <= bound)
+                {
+                    return Err(corrupt("directory branch interval mismatch"));
+                }
+                let rows = rows.array()?;
+                let offset = object.bytes.len() - rows.remaining_bytes().len();
+                let remaining = rows.len();
+                (
+                    offset,
+                    remaining,
+                    DirNodeKind::Branch {
+                        root,
+                        tree_depth,
+                        height,
+                        previous: lower.map(<[u8]>::to_vec),
+                    },
+                )
+            }
+            _ => return Err(corrupt("expected directory node")),
+        };
+        Ok(DirNodeFrame {
+            object,
+            dir_depth,
+            offset,
+            remaining,
+            kind,
         })
+    }
+    fn step_dir_branch(
+        &self,
+        frame: &mut DirNodeFrame,
+        budget: &mut Budget,
+    ) -> Result<Option<DirNodeFrame>> {
+        if frame.remaining == 0 {
+            return Ok(None);
+        }
+        let DirNodeKind::Branch {
+            root,
+            tree_depth,
+            height,
+            previous,
+        } = &mut frame.kind
+        else {
+            unreachable!("step_dir_branch called on leaf");
+        };
+        let mut iter = crate::v1::cbor_view::Items::from_raw(
+            &frame.object.bytes[frame.offset..],
+            frame.remaining,
+        );
+        let row = iter.next().expect("remaining > 0")?;
+        frame.offset = frame.object.bytes.len() - iter.remaining_bytes().len();
+        frame.remaining = iter.len();
+        let [key, child] = row.fields()?;
+        let key = key.bytes()?;
+        let child = *frame
+            .object
+            .children
+            .get(usize::try_from(child.uint()?).map_err(|_| corrupt("child index"))?)
+            .ok_or_else(|| corrupt("child index"))?;
+        budget.check_reference(*root, child)?;
+        let child_height = height
+            .checked_sub(1)
+            .ok_or_else(|| corrupt("directory branch height mismatch"))?;
+        let next = self.open_dir_node(
+            child,
+            frame.dir_depth,
+            *tree_depth + 1,
+            Some(child_height),
+            previous.as_deref(),
+            Some(key),
+            budget,
+        )?;
+        match previous {
+            Some(buf) => {
+                buf.clear();
+                buf.extend_from_slice(key);
+            }
+            None => *previous = Some(key.to_vec()),
+        }
+        Ok(Some(next))
     }
     #[allow(
         clippy::too_many_arguments,
@@ -1043,49 +1267,80 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveReader<'a, S> {
         budget: &mut Budget,
         report: &mut VerificationReport,
     ) -> Result<()> {
-        budget.depth(depth)?;
-        budget.memory((depth + 1).saturating_mul(DIRECTORY_LEAF_LIMIT))?;
-        self.walk_directory_view(root, None, None, None, budget, 0, &mut |entry, budget| {
-            let [_, kind, _, value] = entry.fields()?;
-            let kind = kind.uint()?;
-            let logical = if kind == 0 {
-                value.fields::<3>()?[0].uint()?
-            } else {
-                0
-            };
-            budget.entry(logical)?;
-            report.entries += 1;
-            match kind {
-                0 => {
-                    report.files += 1;
-                    report.logical_bytes = report
-                        .logical_bytes
-                        .checked_add(logical)
-                        .ok_or(Error::Limit("logical bytes"))?;
-                    let [_, storage, data] = value.fields::<3>()?;
-                    if storage.uint()? == 1 {
-                        let extent = entry.child(data)?;
-                        self.extents(
-                            extent,
-                            logical,
-                            None,
-                            0,
-                            logical,
-                            // The graph walk authenticates every physical
-                            // byte occurrence and its declared extent length.
-                            None::<&mut std::io::Sink>,
-                            budget,
-                            0,
-                        )?;
+        let mut stack = vec![self.open_dir_node(root, depth, 0, None, None, None, budget)?];
+        while let Some(frame) = stack.last_mut() {
+            match &mut frame.kind {
+                DirNodeKind::Leaf { .. } => {
+                    if frame.remaining == 0 {
+                        stack.pop();
+                        continue;
                     }
-                    // Inline byte lengths and contents were authenticated by
-                    // the intrinsic directory admission; no owned copy is needed.
+                    let mut iter = crate::v1::cbor_view::Items::from_raw(
+                        &frame.object.bytes[frame.offset..],
+                        frame.remaining,
+                    );
+                    let row = iter.next().expect("remaining > 0")?;
+                    frame.offset = frame.object.bytes.len() - iter.remaining_bytes().len();
+                    frame.remaining = iter.len();
+                    let entry = super::pages::EntryView {
+                        object: frame.object.as_ref().into(),
+                        row,
+                    };
+                    let [_, kind, _, value] = entry.fields()?;
+                    let kind = kind.uint()?;
+                    let logical = if kind == 0 {
+                        value.fields::<3>()?[0].uint()?
+                    } else {
+                        0
+                    };
+                    budget.entry(logical)?;
+                    report.entries += 1;
+                    match kind {
+                        0 => {
+                            report.files += 1;
+                            report.logical_bytes = report
+                                .logical_bytes
+                                .checked_add(logical)
+                                .ok_or(Error::Limit("logical bytes"))?;
+                            let [_, storage, data] = value.fields::<3>()?;
+                            if storage.uint()? == 1 {
+                                let extent = entry.child(data)?;
+                                self.extents(
+                                    extent,
+                                    logical,
+                                    None,
+                                    0,
+                                    logical,
+                                    // The graph walk authenticates every physical
+                                    // byte occurrence and its declared extent length.
+                                    None::<&mut std::io::Sink>,
+                                    budget,
+                                    0,
+                                )?;
+                            }
+                            // Inline byte lengths and contents were authenticated by
+                            // the intrinsic directory admission; no owned copy is needed.
+                        }
+                        1 => {
+                            let child = entry.child(value)?;
+                            let next_depth = frame.dir_depth + 1;
+                            let next =
+                                self.open_dir_node(child, next_depth, 0, None, None, None, budget)?;
+                            stack.push(next);
+                        }
+                        _ => {}
+                    }
                 }
-                1 => self.verify_directory(entry.child(value)?, depth + 1, budget, report)?,
-                _ => {}
+                DirNodeKind::Branch { .. } => {
+                    if let Some(next) = self.step_dir_branch(frame, budget)? {
+                        stack.push(next);
+                    } else {
+                        stack.pop();
+                    }
+                }
             }
-            Ok(())
-        })
+        }
+        Ok(())
     }
     /// Verify the portable snapshot and export its commit in one graph walk.
     /// The caller is responsible for physical file validation and for staging
@@ -1174,6 +1429,26 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveReader<'a, S> {
         Ok(())
     }
 }
+struct DirNodeFrame {
+    object: std::sync::Arc<super::super::CanonicalObject>,
+    dir_depth: usize,
+    offset: usize,
+    remaining: usize,
+    kind: DirNodeKind,
+}
+
+enum DirNodeKind {
+    Leaf {
+        pop_path_on_resume: bool,
+    },
+    Branch {
+        root: ObjectRef,
+        tree_depth: usize,
+        height: u64,
+        previous: Option<Vec<u8>>,
+    },
+}
+
 pub(crate) fn write_zeros<W: Write>(output: &mut W, mut count: u64, budget: &Budget) -> Result<()> {
     let zeros = [0u8; 64 * 1024];
     while count > 0 {

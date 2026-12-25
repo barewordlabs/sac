@@ -1038,3 +1038,89 @@ fn extract_tree_case_collision_leaves_no_stage_residue() {
         Err(other) => panic!("unexpected extract_tree error: {other:?}"),
     }
 }
+
+#[test]
+fn deep_directory_tree_runs_within_one_mib_stack() {
+    // Windows executables default to a 1 MiB main-thread stack. Deep archives
+    // near `Limits::default().max_depth` (256) must not recurse on the call
+    // stack during build, verification, listing, damage survey, extraction, or
+    // removal.
+    let handle = std::thread::Builder::new()
+        .name("sac-1mib-stack".into())
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            const DEPTH: usize = 200;
+            let mut components: Vec<Vec<u8>> = Vec::with_capacity(DEPTH + 1);
+            for depth in 0..DEPTH {
+                components.push(format!("d{depth}").into_bytes());
+            }
+            components.push(b"leaf.txt".to_vec());
+
+            let mut store = MemoryStore::sealed();
+            let mut builder = ArchiveBuilder::new(&mut store);
+            builder.add_file(&components, b"deep-1mib-ok").unwrap();
+            let snapshot = builder.finish().unwrap();
+
+            let reader = ArchiveReader::open(&store, snapshot, Limits::default()).unwrap();
+            let report = reader.verify().unwrap();
+            assert_eq!(report.entries, (DEPTH + 1) as u64);
+            assert_eq!(report.files, 1);
+
+            let listed = reader.list().unwrap();
+            assert_eq!(listed.len(), DEPTH + 1);
+            assert_eq!(listed.last().unwrap().path, components);
+
+            #[cfg(feature = "native")]
+            {
+                let survey = reader.survey_damage().unwrap();
+                assert!(survey.is_intact());
+                assert_eq!(survey.files, 1);
+                assert_eq!(survey.entries, (DEPTH + 1) as u64);
+
+                let dir = tempfile::tempdir().unwrap();
+                let extracted = dir.path().join("extracted");
+                let extracted_report = reader.extract_tree(&extracted).unwrap();
+                assert_eq!(extracted_report.files, 1);
+                assert_eq!(extracted_report.entries, (DEPTH + 1) as u64);
+                let mut leaf = extracted;
+                for part in &components {
+                    leaf.push(std::str::from_utf8(part).unwrap());
+                }
+                assert_eq!(std::fs::read(&leaf).unwrap(), b"deep-1mib-ok");
+
+                let archive_path = dir.path().join("deep.sac");
+                let mut bulk_store =
+                    sac::v1::NativeStore::create_live(&archive_path, [7u8; 16]).unwrap();
+                let mut bulk = ArchiveBuilder::bulk(&mut bulk_store, Limits::default()).unwrap();
+                bulk.add_file(&components, b"deep-bulk-ok").unwrap();
+                let bulk_snapshot = bulk.finish().unwrap();
+                bulk_store.publish(bulk_snapshot).unwrap();
+                let bulk_reader =
+                    ArchiveReader::open(&bulk_store, bulk_snapshot, Limits::default()).unwrap();
+                assert_eq!(bulk_reader.verify().unwrap().files, 1);
+                let sealed =
+                    sac::v1::pack_snapshot(&bulk_store, bulk_snapshot, Vec::new()).unwrap();
+                let sealed_store = MemoryStore::from_bytes(sealed).unwrap();
+                sealed_store.validate().unwrap();
+                let native_out = dir.path().join("native-extracted");
+                assert_eq!(bulk_reader.extract_tree(&native_out).unwrap().files, 1);
+                drop(bulk_reader);
+                drop(bulk_store);
+                let native_reader = sac::v1::NativeReader::open(&archive_path).unwrap();
+                native_reader
+                    .validate_with_limits(&Limits::default())
+                    .unwrap();
+            }
+
+            let dir_root = reader.directory_root();
+            drop(reader);
+            let mut editor =
+                ArchiveBuilder::from_directory(&mut store, dir_root, Limits::default());
+            editor.remove_file(&components).unwrap();
+            let removed = editor.finish().unwrap();
+            let after = ArchiveReader::open(&store, removed, Limits::default()).unwrap();
+            assert_eq!(after.verify().unwrap().files, 0);
+        })
+        .expect("spawn 1 MiB stack thread");
+    handle.join().expect("deep tree overflowed 1 MiB stack");
+}

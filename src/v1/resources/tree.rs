@@ -1067,32 +1067,43 @@ fn remove_path<S: ObjectStore + ?Sized>(
     budget: &mut Budget,
     depth: usize,
 ) -> Result<ObjectRef> {
-    budget.depth(depth)?;
-    let existing = lookup_entry(store, root, &path[0], budget)?.ok_or(Error::Missing)?;
-    if path.len() > 1 {
+    let mut ancestors = Vec::with_capacity(path.len().saturating_sub(1));
+    let mut current = root;
+    let mut level = depth;
+    for component in &path[..path.len() - 1] {
+        budget.depth(level)?;
+        let existing = lookup_entry(store, current, component, budget)?.ok_or(Error::Missing)?;
         let EntryData::Directory(child) = existing.data else {
             return Err(corrupt("path parent is not directory"));
         };
-        let replacement = remove_path(store, child, &path[1..], directories, budget, depth + 1)?;
-        let entry = Entry {
-            name: existing.name,
-            metadata: existing.metadata,
-            data: EntryData::Directory(replacement),
-        };
-        let updated = insert_page(store, root, entry, true, budget, depth)?;
-        let height = match directory(budget.get(store, root)?.as_ref())? {
-            DirectoryNode::Leaf(_) => 0,
-            DirectoryNode::Branch { height, .. } => height,
-        };
-        return finish_directory_pages(store, height, updated, budget);
+        ancestors.push((current, existing.name, existing.metadata, level));
+        current = child;
+        level += 1;
     }
+    budget.depth(level)?;
+    let leaf_name = &path[path.len() - 1];
+    let existing = lookup_entry(store, current, leaf_name, budget)?.ok_or(Error::Missing)?;
     if !directories && matches!(existing.data, EntryData::Directory(_)) {
         return Err(corrupt("remove_file requires file or symlink"));
     }
-    match remove_page(store, root, &path[0], budget, depth)? {
-        Some((_, reference, _)) => Ok(reference),
-        None => Ok(store_leaf(store, &[])?.1),
+    let mut replacement = match remove_page(store, current, leaf_name, budget, level)? {
+        Some((_, reference, _)) => reference,
+        None => store_leaf(store, &[])?.1,
+    };
+    while let Some((parent_root, name, metadata, parent_level)) = ancestors.pop() {
+        let entry = Entry {
+            name,
+            metadata,
+            data: EntryData::Directory(replacement),
+        };
+        let updated = insert_page(store, parent_root, entry, true, budget, parent_level)?;
+        let height = match directory(budget.get(store, parent_root)?.as_ref())? {
+            DirectoryNode::Leaf(_) => 0,
+            DirectoryNode::Branch { height, .. } => height,
+        };
+        replacement = finish_directory_pages(store, height, updated, budget)?;
     }
+    Ok(replacement)
 }
 fn remove_page<S: ObjectStore + ?Sized>(
     store: &mut S,
@@ -1209,15 +1220,12 @@ fn update_directory<S: ObjectStore + ?Sized>(
     budget: &mut Budget,
     depth: usize,
 ) -> Result<ObjectRef> {
-    budget.depth(depth)?;
-    let entry = if path.len() == 1 {
-        Entry {
-            name: path[0].clone(),
-            metadata,
-            data,
-        }
-    } else {
-        let old = lookup_entry(store, root, &path[0], budget)?;
+    let mut ancestors = Vec::with_capacity(path.len().saturating_sub(1));
+    let mut current = root;
+    let mut level = depth;
+    for component in &path[..path.len() - 1] {
+        budget.depth(level)?;
+        let old = lookup_entry(store, current, component, budget)?;
         let (child, parent_metadata) = match old {
             Some(Entry {
                 data: EntryData::Directory(r),
@@ -1227,26 +1235,32 @@ fn update_directory<S: ObjectStore + ?Sized>(
             Some(_) => return Err(corrupt("path parent is not a directory")),
             None => (store_leaf(store, &[])?.1, empty_metadata()),
         };
-        let r = update_directory(
-            store,
-            child,
-            &path[1..],
-            metadata,
-            data,
-            replace,
-            budget,
-            depth + 1,
-        )?;
-        Entry {
-            name: path[0].clone(),
-            metadata: parent_metadata,
-            data: EntryData::Directory(r),
-        }
+        ancestors.push((current, component.clone(), parent_metadata, level));
+        current = child;
+        level += 1;
+    }
+    budget.depth(level)?;
+    let entry = Entry {
+        name: path[path.len() - 1].clone(),
+        metadata,
+        data,
     };
-    let object = budget.get(store, root)?;
+    let object = budget.get(store, current)?;
     let height = directory_height(&object)?;
-    let changes = insert_page(store, root, entry, replace || path.len() > 1, budget, depth)?;
-    finish_directory_pages(store, height, changes, budget)
+    let changes = insert_page(store, current, entry, replace, budget, level)?;
+    let mut updated = finish_directory_pages(store, height, changes, budget)?;
+    while let Some((parent_root, name, parent_metadata, parent_level)) = ancestors.pop() {
+        let entry = Entry {
+            name,
+            metadata: parent_metadata,
+            data: EntryData::Directory(updated),
+        };
+        let object = budget.get(store, parent_root)?;
+        let height = directory_height(&object)?;
+        let changes = insert_page(store, parent_root, entry, true, budget, parent_level)?;
+        updated = finish_directory_pages(store, height, changes, budget)?;
+    }
+    Ok(updated)
 }
 
 fn finish_directory_pages<S: ObjectStore + ?Sized>(

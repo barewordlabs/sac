@@ -411,6 +411,16 @@ pub struct Items<'a> {
     bytes: &'a [u8],
     remaining: usize,
 }
+impl<'a> Items<'a> {
+    /// Remaining encoded bytes of the array (a suffix of the parent item).
+    pub(crate) fn remaining_bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+    /// Resume iterating an already-validated array tail from `bytes` and `remaining`.
+    pub(crate) fn from_raw(bytes: &'a [u8], remaining: usize) -> Self {
+        Self { bytes, remaining }
+    }
+}
 impl<'a> Iterator for Items<'a> {
     type Item = Result<Item<'a>>;
     fn next(&mut self) -> Option<Self::Item> {
