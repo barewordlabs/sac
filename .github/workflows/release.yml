@@ -19,7 +19,7 @@ env:
 
 jobs:
   verify-tag:
-    name: Verify tag & workspace version
+    name: Verify tag, changelog, formatting & audit
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
@@ -32,7 +32,7 @@ jobs:
           components: rustfmt
       - name: Check formatting
         run: cargo fmt --all --check
-      - name: Validate tag matches Cargo.toml versions
+      - name: Validate tag matches Cargo.toml versions and CHANGELOG.md
         id: meta
         shell: bash
         run: |
@@ -63,6 +63,11 @@ jobs:
             exit 1
           fi
 
+          if ! grep -Eq "^## ${version}([[:space:]]|$)" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no release heading for version $version"
+            exit 1
+          fi
+
           prerelease="false"
           if [[ "$version" == *-* ]]; then
             prerelease="true"
@@ -71,6 +76,10 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit Cargo.lock
+        run: cargo audit
 
   build:
     name: Build (${{ matrix.target }})
@@ -114,6 +123,18 @@ jobs:
           set -euo pipefail
           cargo build --release --locked --target "${{ matrix.target }}" --bin sac
           cargo build --release --locked --target "${{ matrix.target }}" -p sac-registry --bin sac-registry
+      - name: Verify macOS binary dylib contract
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for bin in "target/${{ matrix.target }}/release/sac" "target/${{ matrix.target }}/release/sac-registry"; do
+            bad="$(otool -L "$bin" | tail -n +2 | awk '{print $1}' | grep -Ev '^(/System/Library/|/usr/lib/|@rpath/)' || true)"
+            if [[ -n "$bad" ]]; then
+              echo "::error::Disallowed dynamic library dependency in $bin: $bad"
+              exit 1
+            fi
+          done
       - name: Smoke-test release binaries
         shell: bash
         run: |
@@ -132,12 +153,26 @@ jobs:
             "$reg_bin" --version | grep -F "${{ needs.verify-tag.outputs.version }}"
             work="$(mktemp -d)"
             trap 'rm -rf "$work"' EXIT
+            if [[ "${{ runner.os }}" == "Windows" ]]; then
+              work_native="$(cygpath -m "$work")"
+            else
+              work_native="$work"
+            fi
             mkdir -p "$work/src"
             printf 'sac-release-smoke\n' > "$work/src/hello.txt"
-            "$sac_bin" pack "$work/src" "$work/smoke.sac"
-            "$sac_bin" verify "$work/smoke.sac"
-            "$sac_bin" extract "$work/smoke.sac" "$work/out"
+
+            # End-to-end `sac` pack -> verify -> extract check.
+            "$sac_bin" pack "$work_native/src" "$work_native/smoke.sac"
+            "$sac_bin" verify "$work_native/smoke.sac"
+            "$sac_bin" extract "$work_native/smoke.sac" "$work_native/out"
             cmp -s "$work/src/hello.txt" "$work/out/hello.txt"
+
+            # End-to-end `sac-registry` publish -> resolve -> fetch -> verify check.
+            "$reg_bin" --registry "$work_native/reg" publish smoke/a@1 "$work_native/smoke.sac"
+            "$reg_bin" --registry "$work_native/reg" resolve smoke/a@1
+            "$reg_bin" --registry "$work_native/reg" fetch smoke/a@1 -o "$work_native/fetched.sac"
+            "$reg_bin" --registry "$work_native/reg" verify
+            cmp -s "$work/smoke.sac" "$work/fetched.sac"
           else
             lipo -archs "$sac_bin" | grep -Fx "x86_64"
             lipo -archs "$reg_bin" | grep -Fx "x86_64"
@@ -163,7 +198,7 @@ jobs:
 
           mkdir -p upload
           if [[ "${{ matrix.archive }}" == "tar.gz" ]]; then
-            tar -C dist -czf "upload/${stem}.tar.gz" "${stem}"
+            COPYFILE_DISABLE=1 tar -C dist -czf "upload/${stem}.tar.gz" "${stem}"
           else
             7z a -tzip "upload/${stem}.zip" "./dist/${stem}" >/dev/null
           fi
@@ -174,11 +209,13 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Checksums & GitHub Release
+    name: Checksums, Provenance & GitHub Release
     needs: [verify-tag, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -190,6 +227,12 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
+          count="$(ls -1 sac-* | wc -l | tr -d ' ')"
+          if [[ "$count" -ne 5 ]]; then
+            echo "::error::Expected 5 release archives, found $count"
+            ls -la
+            exit 1
+          fi
           LC_ALL=C sh -c 'sha256sum sac-* > SHA256SUMS'
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
@@ -198,6 +241,13 @@ jobs:
           name: release-checksums
           path: dist/SHA256SUMS
           if-no-files-found: error
+      - name: Attest build provenance
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/sac-*
+            dist/SHA256SUMS
       - name: Publish GitHub Release
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:

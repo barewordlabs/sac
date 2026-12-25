@@ -249,7 +249,7 @@ fn tidy_since(start: Instant, base: &Path, gone: Duration, unused: Duration) -> 
         }
     }
     if names.is_empty() {
-        if is_idle(changed(&open)?, unused) {
+        if is_idle(changed(&open)?, unused) && has_name(CWD, base, &open)? {
             // This never removes a directory that has got an entry meanwhile.
             std::fs::remove_dir(base)?;
         }
@@ -312,7 +312,8 @@ fn is_idle(changed: Option<std::time::SystemTime>, limit: Duration) -> bool {
 /// every file has on a volume that supports it. The root of the volume shows
 /// whether this one does.
 fn is_archive_gone(device: u64, inode: u64) -> bool {
-    let exists = |inode| statat(CWD, format!("/.vol/{device}/{inode}"), AtFlags::empty()).map(drop);
+    let exists =
+        |inode| statat(CWD, format!("/.vol/{device}/{inode}"), AtFlags::empty()).map(|_| ());
     cfg!(target_os = "macos") && exists(2).is_ok() && exists(inode) == Err(Errno::NOENT)
 }
 /// Whether locks in this directory are those of all its users. Another computer
@@ -341,7 +342,7 @@ fn has_reliable_locks(dir: &File) -> bool {
         false
     }
 }
-fn has_name(parent: &File, name: &std::ffi::CStr, file: &File) -> Result<bool> {
+fn has_name(parent: impl AsFd, name: impl rustix::path::Arg, file: &File) -> Result<bool> {
     let named = found(statat(parent, name, AtFlags::SYMLINK_NOFOLLOW))?;
     let row = file.metadata()?;
     #[allow(clippy::unnecessary_cast)]

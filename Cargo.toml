@@ -38,7 +38,7 @@ exclude = [
 default = ["native", "trust", "privacy-age", "http"]
 trust = ["dep:ed25519-dalek", "dep:zeroize"]
 compression = ["dep:zstd", "dep:zstd-safe", "dep:zstd-sys"]
-native = ["compression", "dep:serde", "dep:tempfile", "dep:same-file", "dep:cap-std", "dep:rustix", "dep:libc", "dep:getrandom", "dep:windows-sys", "dep:zeroize"]
+native = ["compression", "dep:serde", "dep:serde_json", "dep:tempfile", "dep:same-file", "dep:cap-std", "dep:rustix", "dep:libc", "dep:getrandom", "dep:windows-sys", "dep:zeroize"]
 serde = ["dep:serde"]
 http = ["dep:reqwest"]
 privacy-age = ["native", "dep:age"]
@@ -51,9 +51,8 @@ hex                   = "0.4"
 lz4_flex              = { version = "0.12", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 sha2                  = "0.11"
 serde                 = { version = "1", features = ["derive"], optional = true }
-serde_json            = { version = "1", features = ["preserve_order"] }
+serde_json            = { version = "1", features = ["preserve_order"], optional = true }
 thiserror             = "2"
-unicode-normalization = "0.1"
 # Pin zstd, zstd-safe, and zstd-sys to the audited zstd 1.5.7 release so
 # downstream consumers reproduce byte-identical compressed frames and digests.
 zstd                  = { version = "=0.13.4", optional = true }
@@ -79,6 +78,9 @@ windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32
 name = "sac"
 path = "src/bin/sac.rs"
 required-features = ["native"]
+
+[dev-dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { version = "1.1.4", features = ["fs", "process", "pty"] }

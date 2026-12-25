@@ -3,11 +3,11 @@ format = "voss.lock/v1"
 
 build_language {
     id = "voss.build-language/v1"
-    sha256 = "2646806526a827a49642935f42f4e52842ffe124e83799bdb10d4971fa6987c7"
+    sha256 = "636d8757214c7b2884aac81264ced5baef018b4ec88b56222fcd85d37b81a611"
 }
 
 foreign_lock "Cargo.lock" {
     ecosystem = "cargo"
-    sha256 = "194153db115c7389a14b2d198b7ae6efd3b6dea199eccd625a9c5aad40fb7163"
-    entries = 322
+    sha256 = "382ce4fba196bbedc4a756565128ae3465c2870214dc26302454d089b99a62c4"
+    entries = 321
 }
