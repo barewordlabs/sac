@@ -235,13 +235,13 @@ impl Base {
 #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
 fn checksum(mut crc: u32, bytes: &[u8]) -> u32 {
     use core::arch::aarch64::{__crc32cb, __crc32cd};
-    let mut words = bytes.chunks_exact(8);
+    let (words, remainder) = bytes.as_chunks::<8>();
     // Target guarantees CRC. These intrinsics accept values, not pointers.
     unsafe {
-        for word in &mut words {
-            crc = __crc32cd(crc, u64::from_le_bytes(word.try_into().unwrap()));
+        for word in words {
+            crc = __crc32cd(crc, u64::from_le_bytes(*word));
         }
-        for byte in words.remainder() {
+        for byte in remainder {
             crc = __crc32cb(crc, *byte);
         }
     }
@@ -901,7 +901,7 @@ impl JournalReader {
         }
         self.children.clear();
         let mut hints = &self.frame[start..];
-        for child in self.frame[HEADER..start].chunks_exact(REF_BYTES) {
+        for child in self.frame[HEADER..start].as_chunks::<REF_BYTES>().0 {
             self.children
                 .push(self.reference(child, &mut hints, sequence)?);
         }
@@ -1270,7 +1270,7 @@ impl TransientJournal {
                 self.children.clear();
                 let mut hints =
                     &self.frame[node.children as usize * REF_BYTES..node.children_bytes as usize];
-                for child in self.frame[..node.children as usize * 8].chunks_exact(8) {
+                for child in self.frame[..node.children as usize * 8].as_chunks::<8>().0 {
                     let reference =
                         decoded_reference(child, &mut hints, self.journal.scope, u64::MAX / 2)?;
                     let resolved = if let Reference::Local(id) = reference

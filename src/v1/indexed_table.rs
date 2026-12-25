@@ -151,10 +151,10 @@ where
         // Store cumulative ends even for absent slots, so rank and offset
         // selection are constant time and present empty values stay distinct.
         let mut previous = (1 + LEAF_WIDTH * 4) as u32;
-        for end in body[1..1 + LEAF_WIDTH * 4].chunks_exact_mut(4) {
-            let offset = u32::from_le_bytes((&*end).try_into().unwrap());
+        for end in body[1..1 + LEAF_WIDTH * 4].as_chunks_mut::<4>().0 {
+            let offset = u32::from_le_bytes(*end);
             if offset == 0 {
-                end.copy_from_slice(&previous.to_le_bytes());
+                *end = previous.to_le_bytes();
             } else {
                 previous = offset;
             }
@@ -1146,8 +1146,8 @@ mod tests {
         let mut store = MemoryStore::sealed();
         let limits = Limits::default();
         let mut body = vec![1; 1 + LEAF_WIDTH * 4 + 3];
-        for end in body[1..1 + LEAF_WIDTH * 4].chunks_exact_mut(4) {
-            end.copy_from_slice(&((1 + LEAF_WIDTH * 4) as u32).to_le_bytes());
+        for end in body[1..1 + LEAF_WIDTH * 4].as_chunks_mut::<4>().0 {
+            *end = ((1 + LEAF_WIDTH * 4) as u32).to_le_bytes();
         }
         let end = body.len() as u32;
         body[5..9].copy_from_slice(&end.to_le_bytes());

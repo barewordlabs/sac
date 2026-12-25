@@ -76,7 +76,7 @@ pub fn restore_layout(data: &[u8]) {
     };
     let mut chunks = Vec::new();
     let mut entries = 0;
-    for pair in counts.chunks_exact(2).take(6) {
+    for pair in counts.as_chunks::<2>().0.iter().take(6) {
         let blob = take(8 * (usize::from(pair[0]) + 1));
         let links = u64::from(pair[1] % 16);
         entries += links;

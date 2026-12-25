@@ -426,10 +426,7 @@ fn realm_permitted(endpoint: &Url, realm: &Url, sending_login: bool) -> bool {
         return false;
     }
     let suffix = ep_labels[ep_labels.len() - common..].join(".");
-    if common == 2 && SHARED_SUFFIXES.contains(&suffix.as_str()) {
-        return false;
-    }
-    true
+    !(common == 2 && SHARED_SUFFIXES.contains(&suffix.as_str()))
 }
 
 /// Holds the proof that the registry last accepted.

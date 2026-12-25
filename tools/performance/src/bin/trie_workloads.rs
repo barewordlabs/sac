@@ -102,7 +102,7 @@ fn main() {
     let first = if backend != "trie" {
         let mut builder = ArchiveBuilder::new(&mut memory);
         for (key, bytes) in &initial {
-            builder.add_file(&[key.clone()], bytes).unwrap();
+            builder.add_file(std::slice::from_ref(key), bytes).unwrap();
         }
         builder.finish().unwrap()
     } else {
@@ -347,7 +347,7 @@ fn main() {
         assert_eq!(old.verify().unwrap().files, initial.len() as u64);
         for (key, value) in &initial {
             assert_eq!(
-                &old.read_file_bounded(&[key.clone()], 64)
+                &old.read_file_bounded(std::slice::from_ref(key), 64)
                     .unwrap()
                     .unwrap()
                     .1,
@@ -395,11 +395,9 @@ fn main() {
     } else {
         None
     };
-    if spill {
-        if let Some(export_store) = &mut export_store {
-            export_store.set_append_index_memory_budget(0).unwrap();
-            export_store.set_decoded_cache_budget(0);
-        }
+    if spill && let Some(export_store) = &mut export_store {
+        export_store.set_append_index_memory_budget(0).unwrap();
+        export_store.set_decoded_cache_budget(0);
     }
     let (export_root, export_cpu_ns, export_ns) = if let Some(export_store) = &mut export_store {
         let mut dual = DualMap::open(export_store, root).unwrap();
@@ -436,7 +434,7 @@ fn main() {
         for (key, value) in &expected {
             assert_eq!(
                 &packed_reader
-                    .read_file_bounded(&[key.clone()], 65536)
+                    .read_file_bounded(std::slice::from_ref(key), 65536)
                     .unwrap()
                     .unwrap()
                     .1,

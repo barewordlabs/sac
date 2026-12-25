@@ -136,7 +136,7 @@ impl Dense {
             return Err(corrupt("dense table shard count"));
         }
         let mut max_shard = 0;
-        for shard in payload[PREFIX..].chunks_exact(SHARD_INFO) {
+        for shard in payload[PREFIX..].as_chunks::<SHARD_INFO>().0 {
             let length = read_u32(shard) as usize;
             if !(4..=MAX_SHARD).contains(&length) {
                 return Err(corrupt("dense table shard bytes"));

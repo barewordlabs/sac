@@ -8,8 +8,8 @@ pub enum DualMap {
     Production(LiveMap),
 }
 pub enum DualReader<'a, S: ObjectStore + ?Sized> {
-    Prototype(PrototypeReader<'a, S>),
-    Production(LiveMapReader<'a, S>),
+    Prototype(Box<PrototypeReader<'a, S>>),
+    Production(Box<LiveMapReader<'a, S>>),
 }
 impl<S: ObjectStore + ?Sized> DualReader<'_, S> {
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -80,8 +80,8 @@ impl DualMap {
     }
     pub fn reader<'a, S: ObjectStore + ?Sized>(&self, s: &'a S) -> Result<DualReader<'a, S>> {
         match self {
-            Self::Prototype(m) => m.reader(s).map(DualReader::Prototype),
-            Self::Production(m) => m.reader(s).map(DualReader::Production),
+            Self::Prototype(m) => m.reader(s).map(|r| DualReader::Prototype(Box::new(r))),
+            Self::Production(m) => m.reader(s).map(|r| DualReader::Production(Box::new(r))),
         }
     }
 }

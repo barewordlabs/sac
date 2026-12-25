@@ -380,12 +380,8 @@ fn metadata_at_into<R: Read + Seek>(
     buf: &mut Vec<u8>,
 ) -> Result<bool> {
     buf.resize(size, 0);
-    if read_at(records, offset, buf)? != size
-        || metadata_hash(stripe, &buf[..size - 32]) != buf[size - 32..]
-    {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(read_at(records, offset, buf)? == size
+        && metadata_hash(stripe, &buf[..size - 32]) == buf[size - 32..])
 }
 
 /// Reconstruct exact protected bytes, including preamble/slots/trailer. Does not
@@ -706,12 +702,10 @@ impl Galois {
         }
         const STRIP: usize = 512;
         let mut powers = [[0u8; STRIP]; 8];
-        let mut d_chunks = dst.chunks_exact_mut(STRIP);
-        let mut s_chunks = src.chunks_exact(STRIP);
-        for (d, s) in (&mut d_chunks).zip(&mut s_chunks) {
-            let chunk: &[u8; STRIP] = s.try_into().unwrap();
+        let (d_chunks, d_rem) = dst.as_chunks_mut::<STRIP>();
+        let (s_chunks, s_rem) = src.as_chunks::<STRIP>();
+        for (out, chunk) in d_chunks.iter_mut().zip(s_chunks) {
             Self::fill_powers(chunk, &mut powers);
-            let out: &mut [u8; STRIP] = d.try_into().unwrap();
             let mut f = factor;
             while f != 0 {
                 let bit = f.trailing_zeros() as usize;
@@ -722,11 +716,7 @@ impl Galois {
                 }
             }
         }
-        for (a, &b) in d_chunks
-            .into_remainder()
-            .iter_mut()
-            .zip(s_chunks.remainder())
-        {
+        for (a, &b) in d_rem.iter_mut().zip(s_rem) {
             *a ^= self.mul(factor, b);
         }
     }

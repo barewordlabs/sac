@@ -295,10 +295,11 @@ const fn crc32c_tables() -> [[u32; 256]; 8] {
 static CRC32C: [[u32; 256]; 8] = crc32c_tables();
 fn crc32c(bytes: &[u8]) -> u32 {
     let mut crc = !0u32;
-    let mut words = bytes.chunks_exact(8);
-    for word in &mut words {
-        let low = u32::from_le_bytes(word[..4].try_into().unwrap()) ^ crc;
-        let high = u32::from_le_bytes(word[4..].try_into().unwrap());
+    let (words, remainder) = bytes.as_chunks::<8>();
+    for word in words {
+        let value = u64::from_le_bytes(*word);
+        let low = value as u32 ^ crc;
+        let high = (value >> 32) as u32;
         crc = CRC32C[7][(low & 0xff) as usize]
             ^ CRC32C[6][((low >> 8) & 0xff) as usize]
             ^ CRC32C[5][((low >> 16) & 0xff) as usize]
@@ -308,7 +309,7 @@ fn crc32c(bytes: &[u8]) -> u32 {
             ^ CRC32C[1][((high >> 16) & 0xff) as usize]
             ^ CRC32C[0][(high >> 24) as usize];
     }
-    for byte in words.remainder() {
+    for byte in remainder {
         crc = (crc >> 8) ^ CRC32C[0][((crc ^ u32::from(*byte)) & 0xff) as usize];
     }
     !crc

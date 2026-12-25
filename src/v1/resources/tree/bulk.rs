@@ -23,16 +23,22 @@ struct Quota {
 }
 impl Quota {
     fn reserve(&self, n: u64) -> Result<()> {
-        let previous = self
-            .counters
-            .bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                current.checked_add(n).filter(|next| *next <= self.maximum)
-            })
-            .map_err(|_| Error::Limit("bulk temporary bytes"))?;
-        self.counters
-            .peak
-            .fetch_max(previous + n, Ordering::Relaxed);
+        let mut current = self.counters.bytes.load(Ordering::Relaxed);
+        let next = loop {
+            let Some(next) = current.checked_add(n).filter(|next| *next <= self.maximum) else {
+                return Err(Error::Limit("bulk temporary bytes"));
+            };
+            match self.counters.bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break next,
+                Err(observed) => current = observed,
+            }
+        };
+        self.counters.peak.fetch_max(next, Ordering::Relaxed);
         Ok(())
     }
 }

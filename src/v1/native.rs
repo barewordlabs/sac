@@ -2472,7 +2472,6 @@ impl NativeStore {
         )
     }
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn put_checked_edges(
         &mut self,
         kind: u16,

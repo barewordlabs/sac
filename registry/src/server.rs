@@ -183,19 +183,27 @@ impl StagingQuota {
         if bytes == 0 {
             return Ok(());
         }
-        let ok = self
-            .counter
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                let next = current.checked_add(bytes)?;
-                (next <= self.limit).then_some(next)
-            })
-            .is_ok();
-        if !ok {
-            return Err(Failure::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "busy",
-                "too many upload bytes are in progress",
-            ));
+        let mut current = self.counter.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current
+                .checked_add(bytes)
+                .filter(|next| *next <= self.limit)
+            else {
+                return Err(Failure::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "busy",
+                    "too many upload bytes are in progress",
+                ));
+            };
+            match self.counter.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
         }
         self.reserved += bytes;
         Ok(())

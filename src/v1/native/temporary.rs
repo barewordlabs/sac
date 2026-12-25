@@ -729,8 +729,8 @@ fn narrow_table_preserves_values_and_cancellation_across_mapped_and_io_growth() 
 fn stack_batches_preserve_lifo_overwrites_and_failed_reservations() {
     fn frame(ordinal: u64) -> [u8; 45] {
         let mut frame = [0; 45];
-        for chunk in frame[..40].chunks_exact_mut(8) {
-            chunk.copy_from_slice(&ordinal.to_le_bytes());
+        for chunk in frame[..40].as_chunks_mut::<8>().0 {
+            *chunk = ordinal.to_le_bytes();
         }
         frame[40..].fill(ordinal as u8);
         frame

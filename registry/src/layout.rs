@@ -177,8 +177,11 @@ fn visit_locators(
         if frame_end > chunk.len() {
             return Err(Error::Integrity("chunk ends inside a frame"));
         }
-        for locator in chunk[locators..locators + children * LOCATOR].chunks_exact_mut(LOCATOR) {
-            visit(locator.try_into().expect("exact locator chunk"))?;
+        for locator in chunk[locators..locators + children * LOCATOR]
+            .as_chunks_mut::<LOCATOR>()
+            .0
+        {
+            visit(locator)?;
         }
         at = frame_end;
     }
@@ -554,7 +557,7 @@ impl Plan {
             bytes: row.bytes,
         })?;
         let links = self.links(self.entries[index], row.links, source)?;
-        let mut links = links.chunks_exact(LOCATOR);
+        let mut links = links.as_chunks::<LOCATOR>().0.iter();
         let start = self.starts[index];
         visit_locators(&mut chunk, |bytes| {
             let length = wire::le32(bytes, 8);

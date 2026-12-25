@@ -501,14 +501,20 @@ impl HttpSource {
         let Some(reservation) = span.checked_add(1) else {
             return Err(limit);
         };
-        let reserved = self
-            .reserved
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                (reservation <= self.limits.max_wire_bytes.saturating_sub(current))
-                    .then_some(current + reservation)
-            });
-        if reserved.is_err() {
-            return Err(limit);
+        let mut current = self.reserved.load(Ordering::Acquire);
+        loop {
+            if reservation > self.limits.max_wire_bytes.saturating_sub(current) {
+                return Err(limit);
+            }
+            match self.reserved.compare_exchange_weak(
+                current,
+                current + reservation,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
         }
         self.requests.fetch_add(1, Ordering::Relaxed);
         self.requested.fetch_add(span, Ordering::Relaxed);

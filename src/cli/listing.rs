@@ -120,7 +120,7 @@ impl fmt::Display for Hex<'_> {
         const DIGITS: &[u8; 16] = b"0123456789abcdef";
         for part in self.0.chunks(32) {
             let mut text = [0; 64];
-            for (pair, byte) in text.chunks_exact_mut(2).zip(part) {
+            for (pair, byte) in text.as_chunks_mut::<2>().0.iter_mut().zip(part) {
                 pair[0] = DIGITS[usize::from(byte >> 4)];
                 pair[1] = DIGITS[usize::from(byte & 15)];
             }

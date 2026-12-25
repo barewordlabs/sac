@@ -2933,9 +2933,9 @@ fn http_verify_is_single_pass_wire_efficient_and_detects_payload_corruption() {
     // 4 MiB incompressible payload -> 16 x 256 KiB chunks.
     let mut payload = vec![0u8; 4 * 1024 * 1024];
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
-    for chunk in payload.chunks_exact_mut(8) {
+    for chunk in payload.as_chunks_mut::<8>().0 {
         state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-        chunk.copy_from_slice(&state.to_le_bytes());
+        *chunk = state.to_le_bytes();
     }
     fs::write(src.join("big.bin"), &payload).unwrap();
     let archive = dir.path().join("big.sac");
