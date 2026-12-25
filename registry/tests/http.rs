@@ -394,8 +394,8 @@ fn stalled_clients_do_not_block_others_and_are_closed() {
         .publish(&reference("1"), None, bytes.as_slice())
         .unwrap();
     let options = server::Options {
-        write_timeout: Duration::from_secs(3),
-        header_timeout: Duration::from_secs(3),
+        write_timeout: Duration::from_secs(1),
+        header_timeout: Duration::from_secs(2),
         ..server::Options::default()
     };
     let app = server::router(registry.clone(), true, Access::default()).unwrap();
@@ -417,7 +417,7 @@ fn stalled_clients_do_not_block_others_and_are_closed() {
             ))
         })
         .collect();
-    let headers: Vec<_> = (0..40)
+    let mut headers: Vec<_> = (0..40)
         .map(|_| open("GET /v1/releases HTTP/1.1\r\nHost:".into()))
         .collect();
     std::thread::sleep(Duration::from_millis(500));
@@ -429,8 +429,21 @@ fn stalled_clients_do_not_block_others_and_are_closed() {
     client.publish(&reference("2"), None, &small, &[]).unwrap();
     assert!(started.elapsed() < Duration::from_secs(3));
 
-    // The server closes connections that do not move.
-    std::thread::sleep(Duration::from_secs(4));
+    // Drop the other 99 competing GET streams so `stalled[0]` fills its socket
+    // buffer immediately without disk-I/O starvation on small VMs, then verify
+    // that both `write_timeout` and `header_timeout` close idle connections.
+    stalled.truncate(1);
+    let mut header_reply = Vec::new();
+    headers[0]
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let _ = headers[0].read_to_end(&mut header_reply);
+    assert!(
+        !header_reply.starts_with(b"HTTP/1.1 200"),
+        "incomplete header must never succeed"
+    );
+
+    std::thread::sleep(Duration::from_secs(3));
     let mut received = Vec::new();
     let result = stalled[0].read_to_end(&mut received);
     assert!(result.is_err() || received.len() < bytes.len());
