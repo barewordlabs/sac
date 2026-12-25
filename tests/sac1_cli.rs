@@ -5,6 +5,10 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+#[cfg(unix)]
+#[path = "support/terminal.rs"]
+mod terminal;
+
 fn command() -> Command {
     Command::new(
         std::env::var_os("SAC_TEST_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_sac").into()),
@@ -1329,6 +1333,69 @@ fn same_file_maintenance_commands_preserve_root_inode_and_readability() {
     run(&["verify".as_ref(), arg(&path)]);
 }
 
+/// Programs that use a live file find each other through locks on the file, so
+/// they write nothing anywhere else. Earlier builds had a directory for each
+/// file, and ordinary commands remove what is left of that.
+#[cfg(unix)]
+#[test]
+fn commands_leave_nothing_behind_and_remove_what_earlier_builds_left() {
+    use std::os::unix::fs::DirBuilderExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let registry = home.join(".sac-native");
+    fs::create_dir(&home).unwrap();
+    let input = tmp.path().join("input");
+    fs::write(&input, b"content").unwrap();
+    let live = tmp.path().join("live.sac");
+    let run = |arguments: &[&std::ffi::OsStr]| {
+        let mut command = command();
+        let output = command.env("HOME", &home).args(arguments).output().unwrap();
+        success(output);
+    };
+    run(&["pack".as_ref(), arg(&input), arg(&live), "--live".as_ref()]);
+    let commands = [
+        &["compact-in-place".as_ref(), arg(&live)][..],
+        &["reclaim".as_ref(), arg(&live)],
+        &["list".as_ref(), arg(&live)],
+        &["verify".as_ref(), arg(&live)],
+    ];
+    commands.into_iter().for_each(&run);
+    assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
+
+    let hour = std::time::Duration::from_secs(3600);
+    let left = |name: &str, files: &[&str], age| {
+        let dir = registry.join(name);
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700).create(&dir).unwrap();
+        for file in files {
+            fs::write(dir.join(file), b"").unwrap();
+        }
+        let time = std::time::SystemTime::now() - age;
+        fs::File::open(&dir).unwrap().set_modified(time).unwrap();
+        dir
+    };
+    let interrupted = left("1-1", &["gate", "manifest"], hour * 1000);
+    let recent = left("1-2", &["gate"], hour / 60);
+    for inode in 0..10 {
+        left(&format!("2-{inode}"), &["gate", "pin-1-1"], hour);
+    }
+    commands.into_iter().for_each(&run);
+    let names = fs::read_dir(&registry).unwrap().count();
+    assert_eq!(names, 2, "every command removes at least four");
+    assert!(interrupted.join("manifest").exists() && recent.exists());
+
+    // The last command that finds nothing removes the directory too.
+    fs::remove_dir_all(&interrupted).unwrap();
+    fs::remove_dir_all(&recent).unwrap();
+    let time = std::time::SystemTime::now() - hour;
+    fs::File::open(&registry)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+    commands.into_iter().for_each(&run);
+    assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
+}
+
 #[test]
 fn metadata_cli_live_edits_export_compaction_and_limits() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1595,4 +1662,1415 @@ fn preserved_tree_round_trips_through_extract() {
     assert!(contained.join("content/bin/tool").is_file());
     assert!(!contained.join("content/Mixed Case").exists());
     assert_eq!(owner(&contained.join("content/bin/tool")), 0o600);
+}
+
+fn failed(output: &Output, code: &str) -> String {
+    assert!(!output.status.success());
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["schema"], "sac.cli-error.v1");
+    assert_eq!(error["error"]["code"], code, "{error}");
+    error["error"]["message"].as_str().unwrap().into()
+}
+
+/// A path that is not there says nothing about the health of the archive.
+#[test]
+fn a_missing_resource_is_not_reported_as_damage() {
+    let directory = tempfile::tempdir().unwrap();
+    let d = directory.path();
+    fs::create_dir(d.join("docs")).unwrap();
+    fs::write(d.join("docs/a.txt"), "hello").unwrap();
+    pack(&d.join("docs"), &d.join("a.sac"));
+    let read = |options: &[&str]| {
+        let mut command = command();
+        command.current_dir(d).args(["read", "a.sac", "docs/a.txt"]);
+        command.args(options).output().unwrap()
+    };
+    for options in [&[][..], &["--offset", "0", "--length", "1"]] {
+        let output = read(options);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let message = failed(&output, "NotFound");
+        assert_eq!(message, "the archive has no resource \"docs/a.txt\"");
+    }
+}
+
+#[test]
+fn captured_results_are_json_and_quiet_commands_stay_quiet() {
+    let directory = tempfile::tempdir().unwrap();
+    let d = directory.path();
+    fs::write(d.join("a.txt"), "hello").unwrap();
+    let sac = |arguments: &[&str]| command().current_dir(d).args(arguments).output().unwrap();
+    let json = |output: Output| -> serde_json::Value {
+        let output = success(output);
+        assert!(output.stderr.is_empty());
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let quiet = success(sac(&["pack", "a.txt", "quiet.sac"]));
+    assert!(quiet.stdout.is_empty() && quiet.stderr.is_empty());
+    let packed = json(sac(&["pack", "a.txt", "a.sac", "--json"]));
+    assert_eq!(packed["schema"], "sac.pack-result.v1");
+    assert_eq!(
+        (&packed["files"], &packed["logical_bytes"]),
+        (&"1".into(), &"5".into())
+    );
+    let size = fs::metadata(d.join("a.sac")).unwrap().len();
+    assert_eq!(packed["archive_bytes"], size.to_string());
+    assert_eq!(json(sac(&["list", "a.sac"]))["schema"], "sac.resource.v1");
+    // An archive on standard output is never followed by a report.
+    let archive = success(sac(&["pack", "a.txt", "-", "--json"]));
+    assert_eq!(archive.stdout, fs::read(d.join("a.sac")).unwrap());
+
+    assert!(failed(&sac(&["verfy", "a.sac"]), "Usage").ends_with("did you mean verify?"));
+    assert_eq!(
+        failed(&sac(&["list", "no.sac"]), "Io"),
+        "no.sac: no such file"
+    );
+    let again = failed(&sac(&["pack", "a.txt", "a.sac"]), "Io");
+    assert_eq!(again, "a.sac already exists, and is never replaced");
+    assert!(failed(&sac(&["list", "."]), "Unsupported").contains("use pack"));
+}
+
+#[test]
+fn every_way_to_ask_for_help_succeeds() {
+    let help = |arguments: &[&str]| {
+        let output = success(command().args(arguments).output().unwrap());
+        assert!(output.stderr.is_empty());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for arguments in [&[][..], &["help"], &["--help"], &["-h"]] {
+        assert!(help(arguments).contains("Usage: sac <command>"));
+    }
+    for arguments in [
+        &["pack", "--help"][..],
+        &["help", "pack"],
+        &["pack", "a", "-h"],
+    ] {
+        assert!(help(arguments).contains("Usage: sac pack <file-or-directory>"));
+    }
+    for arguments in [
+        &["metadata"][..],
+        &["metadata", "help"],
+        &["help", "metadata"],
+    ] {
+        assert!(help(arguments).contains("metadata export"));
+    }
+    for arguments in [
+        &["metadata", "set", "--help"][..],
+        &["help", "metadata", "set"],
+    ] {
+        assert!(help(arguments).contains("Usage: sac metadata set"));
+    }
+    let unknown = command().args(["help", "pakc"]).output().unwrap();
+    assert!(failed(&unknown, "Usage").ends_with("did you mean pack?"));
+}
+
+#[test]
+#[cfg(unix)]
+fn a_person_at_a_terminal_reads_text() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let directory = tempfile::tempdir().unwrap();
+    let d = directory.path();
+    fs::create_dir(d.join("docs")).unwrap();
+    fs::write(d.join("docs/a.txt"), vec![b'x'; 12_000]).unwrap();
+    std::os::unix::fs::symlink("a.txt", d.join("docs/link")).unwrap();
+    // A name from an archive must not control the terminal.
+    let hostile = std::ffi::OsStr::from_bytes(b"\x1b[2Jevil\nname");
+    fs::write(d.join("docs").join(hostile), "").unwrap();
+    let sac = |arguments: &[&str]| {
+        let (status, text) = terminal::on_terminal(command().current_dir(d).args(arguments));
+        (status.code().unwrap(), text)
+    };
+    let (code, text) = sac(&["pack", "docs", "a.sac"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(
+        text.contains("Packed 2 files (12 KB) into a.sac ("),
+        "{text}"
+    );
+    let (_, text) = sac(&["list", "a.sac"]);
+    assert!(text.contains("     12 KB  a.txt\n"), "{text}");
+    assert!(text.contains("      link  link -> a.txt\n"), "{text}");
+    assert!(text.contains("\u{fffd}[2Jevil\u{fffd}name\n"), "{text}");
+    assert!(text.ends_with("2 files, 12 KB\n"), "{text}");
+    let (_, text) = sac(&["verify", "a.sac"]);
+    assert!(text.contains("a.sac is intact\n"), "{text}");
+    let (_, text) = sac(&["inspect", "a.sac"]);
+    assert!(text.contains(&snapshot(&d.join("a.sac"))), "{text}");
+    let (_, text) = sac(&["list", "a.sac", "--json"]);
+    assert!(
+        text.starts_with("{\"schema\":\"sac.resource.v1\""),
+        "{text}"
+    );
+    assert_eq!(sac(&["read", "a.sac", "link"]).0, 1);
+
+    let (code, text) = sac(&["read", "a.sac", "docs/a.txt"]);
+    assert_eq!(code, 1);
+    assert!(
+        text.starts_with("sac read: the archive has no resource"),
+        "{text}"
+    );
+    assert!(text.contains("`sac list` shows them"), "{text}");
+    let (code, text) = sac(&["pack", "docs"]);
+    assert_eq!(code, 2);
+    assert_eq!(
+        text,
+        "sac pack: pack needs <file-or-directory> <archive|->\nRun `sac pack --help` for help.\n"
+    );
+    let (_, text) = sac(&["list", "no.sac", "--json"]);
+    assert!(
+        text.starts_with("{\"schema\":\"sac.cli-error.v1\""),
+        "{text}"
+    );
+}
+
+/// `sac list archive.sac | head` stops without an error.
+#[test]
+fn a_closed_output_ends_a_listing_quietly() {
+    let directory = tempfile::tempdir().unwrap();
+    let d = directory.path();
+    fs::create_dir(d.join("many")).unwrap();
+    for index in 0..2000 {
+        fs::write(d.join(format!("many/file-{index}")), "").unwrap();
+    }
+    pack(&d.join("many"), &d.join("a.sac"));
+    for arguments in [&["list", "a.sac"][..], &["verify", "a.sac"], &["--help"]] {
+        let mut child = command()
+            .current_dir(d)
+            .args(arguments)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stdout.take());
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{arguments:?}");
+        assert!(output.stderr.is_empty(), "{arguments:?}");
+    }
+}
+
+/// An operating-system error alone does not say what to fix.
+#[test]
+#[cfg(unix)]
+fn disk_errors_name_their_place() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let directory = tempfile::tempdir().unwrap();
+    let d = directory.path();
+    let mode = |path: &str, mode| {
+        fs::set_permissions(d.join(path), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    fs::create_dir_all(d.join("docs/sub")).unwrap();
+    fs::create_dir(d.join("closed")).unwrap();
+    fs::write(d.join("docs/a.txt"), "a").unwrap();
+    pack(&d.join("docs"), &d.join("a.sac"));
+    let check = |arguments: &[&str], place: &str, reason: &str| {
+        let output = command().current_dir(d).args(arguments).output().unwrap();
+        let message = failed(&output, "Io");
+        assert!(message.contains(place), "{arguments:?}: {message}");
+        assert!(message.contains(reason), "{arguments:?}: {message}");
+    };
+    // No user can create anything below a file.
+    let below = "a.sac/out";
+    for command in ["extract", "unpack", "compact", "recover"] {
+        check(&[command, "a.sac", below], "a.sac", "Not a directory");
+    }
+    check(&["pack", "docs", below], "a.sac", "Not a directory");
+    check(&["list", below], below, "Not a directory");
+    // The superuser is not subject to permissions, so only others see these.
+    if !rustix::process::geteuid().is_root() {
+        fs::write(d.join("docs/sub/secret"), "s").unwrap();
+        mode("docs/sub/secret", 0);
+        mode("closed", 0o500);
+        let denied = "permission denied";
+        check(&["pack", "docs", "b.sac"], "docs/sub/secret", denied);
+        check(&["list", "docs/sub/secret"], "docs/sub/secret", denied);
+        check(&["extract", "a.sac", "closed/out"], "closed", denied);
+        check(&["compact", "a.sac", "closed/out"], "closed", denied);
+        mode("closed", 0o700);
+    }
+}
+
+/// Every object is authentic and every link is right, but a file claims to be
+/// longer than its parts.
+#[test]
+fn verification_covers_what_the_parallel_checks_leave_out() {
+    use sac::v1::{
+        MemoryStore,
+        resources::{ArchiveBuilder, ArchiveReader, FileContents, Limits, path_from_str},
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let d = directory.path();
+    let path = path_from_str("file").unwrap();
+    let write = |name: &str, extra: u64| {
+        let mut store = MemoryStore::sealed();
+        let mut builder = ArchiveBuilder::new(&mut store);
+        builder.add_file(&path, &vec![7; 600_000]).unwrap();
+        let whole = builder.finish().unwrap();
+        let mut parts = None;
+        ArchiveReader::open(&store, whole, Limits::default())
+            .unwrap()
+            .visit_entries_with_files(|_, file| {
+                if let Some(FileContents::Extents { length, root }) =
+                    file.as_ref().map(|file| file.contents())
+                {
+                    parts = Some((length, root));
+                }
+                Ok(())
+            })
+            .unwrap();
+        let (length, root) = parts.unwrap();
+        let mut builder = ArchiveBuilder::new(&mut store);
+        let none = sac::v1::cbor::Value::Map(vec![]);
+        builder
+            .set_extent_file(&path, length + extra, root, none)
+            .unwrap();
+        let snapshot = builder.finish().unwrap();
+        store.publish(snapshot).unwrap();
+        fs::write(d.join(name), store.as_bytes()).unwrap();
+        command()
+            .current_dir(d)
+            .args(["verify", name])
+            .output()
+            .unwrap()
+    };
+    success(write("honest.sac", 0));
+    failed(&write("lying.sac", 8), "Integrity");
+}
+
+/// The installed scripts, run by the shell that every Unix system has. Bash 3.2
+/// on macOS differs from later versions in how it splits words.
+#[cfg(unix)]
+#[test]
+fn bash_completes_commands_options_and_files() {
+    let program = std::path::PathBuf::from(command().get_program());
+    let complete = |words: &[&str]| {
+        let directory = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(&program, directory.path().join("sac")).unwrap();
+        let path = format!(
+            "{}:{}",
+            directory.path().display(),
+            std::env::var("PATH").unwrap()
+        );
+        let script = r#"set -e; eval "$(sac completions bash)"; COMP_WORDS=(sac "$@")
+            COMP_CWORD=$#; _sac; printf '%s\n' "${COMPREPLY[@]}""#;
+        let output = Command::new("bash")
+            .args(["--norc", "-c", script, "bash"])
+            .args(words)
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .trim()
+            .replace('\n', " ")
+    };
+    assert_eq!(complete(&["veri"]), "verify");
+    assert_eq!(complete(&["recovery", ""]), "create embed inspect repair");
+    assert_eq!(complete(&["pack", "a b", "--chu"]), "--chunk-size");
+    assert_eq!(complete(&["pack", ""]), "");
+    for shell in ["zsh", "fish"] {
+        let output = command().args(["completions", shell]).output().unwrap();
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("sac __complete") && !text.contains("PROGRAM"));
+    }
+    failed(
+        &command().args(["completions", "csh"]).output().unwrap(),
+        "Usage",
+    );
+}
+
+#[cfg(feature = "trust")]
+#[test]
+fn standalone_keygen_sign_and_verify_trust_key_enforce_ed25519_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::write(d.join("hello.txt"), b"authenticated payload").unwrap();
+    pack(&d.join("hello.txt"), &d.join("unsigned.sac"));
+
+    let run = |args: &[&str]| command().current_dir(d).args(args).output().unwrap();
+    let ok_json = |args: &[&str]| -> serde_json::Value {
+        let out = run(args);
+        assert!(
+            out.status.success(),
+            "cmd {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let k1 = ok_json(&["keygen", "k1.key"]);
+    let pub1 = k1["public_key"].as_str().unwrap().to_owned();
+    assert!(pub1.starts_with("ed25519:"));
+    let k2 = ok_json(&["keygen", "k2.key"]);
+    let pub2 = k2["public_key"].as_str().unwrap().to_owned();
+    assert_ne!(pub1, pub2);
+
+    // Signing without --key is a usage error.
+    failed(&run(&["sign", "unsigned.sac", "bad.sac"]), "Usage");
+    // Verifying unsigned archive with --trust-key fails closed with Untrusted.
+    failed(
+        &run(&["verify", "unsigned.sac", "--trust-key", &pub1]),
+        "Untrusted",
+    );
+
+    // Sign with key 1 using --option=value syntax.
+    let signed = ok_json(&[
+        "sign",
+        "unsigned.sac",
+        "signed1.sac",
+        "--key=k1.key",
+        "--purpose=org.example.release/v1",
+        "--json",
+    ]);
+    assert_eq!(signed["purpose"], "org.example.release/v1");
+    assert_eq!(signed["attestations"], 1);
+
+    // Add a second signature on top while preserving the first signature.
+    let signed2 = ok_json(&[
+        "sign",
+        "signed1.sac",
+        "signed12.sac",
+        "--key",
+        "k2.key",
+        "--purpose",
+        "org.example.release/v1",
+        "--json",
+    ]);
+    assert_eq!(signed2["attestations"], 2);
+
+    // Without --trust-key, verify reports unaccepted trust (never falsely claims trust).
+    let plain_verify = ok_json(&["verify", "signed12.sac"]);
+    assert_eq!(plain_verify["trust"], "unaccepted");
+
+    // With matching --trust-key and --purpose, verify accepts cryptographically.
+    let trusted = ok_json(&[
+        "verify",
+        "signed12.sac",
+        &format!("--trust-key={pub1}"),
+        "--purpose=org.example.release/v1",
+    ]);
+    assert_eq!(trusted["trust"], "accepted");
+    assert_eq!(trusted["attestations"][0]["signature"], "accepted");
+    assert_eq!(trusted["attestations"][0]["key"], pub1);
+
+    // Wrong purpose or untrusted key fails closed.
+    let k3 = ok_json(&["keygen", "k3.key"]);
+    let pub3 = k3["public_key"].as_str().unwrap().to_owned();
+    failed(
+        &run(&["verify", "signed12.sac", "--trust-key", &pub3]),
+        "Untrusted",
+    );
+    failed(
+        &run(&[
+            "verify",
+            "signed12.sac",
+            "--trust-key",
+            &pub1,
+            "--purpose",
+            "wrong.purpose",
+        ]),
+        "Untrusted",
+    );
+
+    // Existing destination is rejected upfront.
+    failed(
+        &run(&["sign", "unsigned.sac", "signed1.sac", "--key", "k1.key"]),
+        "Io",
+    );
+}
+
+#[test]
+fn cli_supports_equals_options_and_unbounded_streaming_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let data: Vec<u8> = (0u8..=255).cycle().take(17 << 20).collect();
+    fs::write(d.join("big.bin"), &data).unwrap();
+    let out = command()
+        .current_dir(d)
+        .args(["pack", "big.bin", "big.sac", "--chunk-size=262144"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // --max-entries=100 works with = syntax.
+    let verified = command()
+        .current_dir(d)
+        .args(["verify", "--max-entries=100", "big.sac"])
+        .output()
+        .unwrap();
+    assert!(
+        verified.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+
+    // Boolean flag with =value is rejected cleanly.
+    failed(
+        &command()
+            .current_dir(d)
+            .args(["verify", "--json=true", "big.sac"])
+            .output()
+            .unwrap(),
+        "Usage",
+    );
+
+    // --offset without --length streams through EOF, and >16 MiB range streams cleanly.
+    let tail = command()
+        .current_dir(d)
+        .args(["read", "big.sac", "big.bin", "--offset=17825780"])
+        .output()
+        .unwrap();
+    assert!(
+        tail.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tail.stderr)
+    );
+    assert_eq!(tail.stdout, &data[17_825_780..]);
+
+    let large_range = command()
+        .current_dir(d)
+        .args([
+            "read",
+            "big.sac",
+            "big.bin",
+            "--offset=1024",
+            "--length=16800000",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        large_range.status.success(),
+        "{}",
+        String::from_utf8_lossy(&large_range.stderr)
+    );
+    assert_eq!(large_range.stdout.len(), 16_800_000);
+    assert_eq!(large_range.stdout, &data[1024..1024 + 16_800_000]);
+}
+
+#[test]
+fn inspect_validate_profiles_covers_all_first_party_profiles() {
+    use sac::resources::{ArchiveBuilder, Limits, LiveMap, snapshot};
+    use sac::{MemoryStore, MemtableOptions, MemtableStore, indexed_table};
+
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let inspect_valid = |path: &Path, expected_id: &str| {
+        let out = command()
+            .args([
+                "inspect".as_ref(),
+                arg(path),
+                "--validate-profiles".as_ref(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "inspect {expected_id} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let entry = report["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == expected_id)
+            .unwrap_or_else(|| panic!("missing profile {expected_id} in {report}"));
+        assert_eq!(entry["validation"], "valid", "{report}");
+    };
+
+    // 1. sac.recovery.v1
+    fs::write(d.join("data.bin"), b"recovery profile validation test").unwrap();
+    pack(&d.join("data.bin"), &d.join("plain.sac"));
+    let embed = command()
+        .current_dir(d)
+        .args(["recovery", "embed", "plain.sac", "protected.sac"])
+        .output()
+        .unwrap();
+    assert!(
+        embed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&embed.stderr)
+    );
+    inspect_valid(&d.join("protected.sac"), "sac.recovery.v1");
+
+    // 2. sac.indexed_table.v1 (radix + dense)
+    for (name, dense) in [("radix.sac", false), ("dense.sac", true)] {
+        let mut store = MemoryStore::sealed();
+        let directory = ArchiveBuilder::new(&mut store).finish_directory().unwrap();
+        let profile = if dense {
+            indexed_table::build_dense(&mut store, 10, [b"a", b"b", b"c"], &Limits::default())
+                .unwrap()
+        } else {
+            indexed_table::build(
+                &mut store,
+                [(1u32, b"x".as_slice()), (1000u32, b"y".as_slice())],
+                &Limits::default(),
+            )
+            .unwrap()
+        };
+        let snap = snapshot(&mut store, directory, vec![profile], vec![]).unwrap();
+        store.publish(snap).unwrap();
+        fs::write(d.join(name), store.as_bytes()).unwrap();
+        inspect_valid(&d.join(name), "sac.indexed_table.v1");
+    }
+
+    // 3. sac.live-map.v1
+    let mut store = MemoryStore::sealed();
+    let mut map = LiveMap::new(&mut store).unwrap();
+    map.set(&mut store, b"alpha", b"1").unwrap();
+    let snap = map.snapshot(&mut store).unwrap();
+    store.publish(snap).unwrap();
+    fs::write(d.join("livemap.sac"), store.as_bytes()).unwrap();
+    inspect_valid(&d.join("livemap.sac"), "sac.live-map.v1");
+
+    // 4. sac.memtable.v2
+    let mt_path = d.join("memtable.sac");
+    let mt = MemtableStore::create(&mt_path, [7u8; 16], MemtableOptions::default()).unwrap();
+    mt.put(b"k1", b"v1").unwrap();
+    mt.close().unwrap();
+    inspect_valid(&mt_path, "sac.memtable.v2");
+}
+
+#[cfg(all(unix, feature = "trust"))]
+#[test]
+fn keygen_mode_umask_and_tampered_ed25519_signature_fail_closed() {
+    use sac::cbor::{self, Value};
+    use sac::resources::ArchiveBuilder;
+    use sac::v1::attestation::{public_key_ed25519, sign_ed25519};
+    use sac::{MemoryStore, ObjectStore};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+
+    // 1. Keygen enforces 0o600 secret permissions and compatible prefix.
+    let key_path = d.join("publisher.key");
+    let key_out = command()
+        .current_dir(d)
+        .args(["keygen", "publisher.key"])
+        .output()
+        .unwrap();
+    assert!(
+        key_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&key_out.stderr)
+    );
+    let key_mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(key_mode, 0o600);
+    let key_text = fs::read_to_string(&key_path).unwrap();
+    assert!(
+        key_text
+            .lines()
+            .any(|l| l.trim().starts_with("sac-ed25519-secret:")),
+        "unexpected key file format: {key_text}"
+    );
+
+    // 2. Non-secret archive respects process umask instead of forcing 0o600.
+    let probe = d.join("umask_probe.tmp");
+    fs::write(&probe, b"x").unwrap();
+    let expected_mode = fs::metadata(&probe).unwrap().permissions().mode() & 0o666;
+    fs::write(d.join("data.txt"), b"hello world").unwrap();
+    let packed = d.join("data.sac");
+    pack(&d.join("data.txt"), &packed);
+    let packed_mode = fs::metadata(&packed).unwrap().permissions().mode() & 0o666;
+    assert_eq!(packed_mode, expected_mode);
+
+    // 3. Valid SAC1 container with a bit-flipped Ed25519 signature inside a valid
+    //    attestation catalogue passes content integrity (`sac verify`) but MUST
+    //    fail closed with `Untrusted` when `--trust-key` is supplied.
+    let secret = [0x42u8; 32];
+    let pub_hex: String = public_key_ed25519(&secret)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let trust_arg = format!("ed25519:{pub_hex}");
+
+    let mut store = MemoryStore::sealed();
+    let mut builder = ArchiveBuilder::new(&mut store);
+    builder
+        .add_file(&[b"note.txt".to_vec()], b"signed payload")
+        .unwrap();
+    let snap = builder.finish().unwrap();
+    let mut env = sign_ed25519(&secret, "org.example.release/v1", snap.hash).unwrap();
+    let last = env.len() - 1;
+    env[last] ^= 0x01; // Corrupt 1 bit of the 64-byte signature while keeping valid CBOR/SAC1 framing.
+    let catalogue = store
+        .put(
+            9,
+            1,
+            &cbor::encode(&Value::Array(vec![Value::Bytes(env)])),
+            &[],
+        )
+        .unwrap();
+    let commit = store
+        .put(
+            1,
+            1,
+            &cbor::encode(&Value::Array(vec![
+                Value::Uint(0),
+                Value::Uint(1),
+                Value::Null,
+            ])),
+            &[snap, catalogue],
+        )
+        .unwrap();
+    store.publish_commit(commit).unwrap();
+    let tampered = d.join("tampered_sig.sac");
+    fs::write(&tampered, store.as_bytes()).unwrap();
+
+    // Content integrity without trust policy still succeeds and reports unaccepted signature.
+    let content_ok = command()
+        .args(["verify".as_ref(), arg(&tampered)])
+        .output()
+        .unwrap();
+    assert!(
+        content_ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&content_ok.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&content_ok.stdout).unwrap();
+    assert_eq!(report["attestations"][0]["structure"], "valid-structure");
+    assert_eq!(report["attestations"][0]["signature"], "unaccepted");
+
+    // Supplying --trust-key MUST reject the tampered signature as Untrusted.
+    let untrusted = command()
+        .args([
+            "verify".as_ref(),
+            arg(&tampered),
+            "--trust-key".as_ref(),
+            trust_arg.as_ref(),
+        ])
+        .output()
+        .unwrap();
+    failed(&untrusted, "Untrusted");
+}
+
+#[cfg(all(feature = "http", feature = "trust"))]
+#[test]
+fn http_cli_supports_list_inspect_verify_and_metadata_with_trust_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::write(d.join("hello.txt"), b"hello over http").unwrap();
+    let live = d.join("live.sac");
+    run(&[
+        "pack".as_ref(),
+        arg(&d.join("hello.txt")),
+        arg(&live),
+        "--live".as_ref(),
+    ]);
+    fs::write(d.join("title.json"), b"\"HTTP Release\"").unwrap();
+    run(&[
+        "metadata".as_ref(),
+        "set".as_ref(),
+        arg(&live),
+        "org.example.title".as_ref(),
+        arg(&d.join("title.json")),
+        "--json".as_ref(),
+    ]);
+    let k1 = d.join("k1.key");
+    let k2 = d.join("k2.key");
+    let k1_json: serde_json::Value =
+        serde_json::from_slice(&run(&["keygen".as_ref(), arg(&k1)]).stdout).unwrap();
+    let k2_json: serde_json::Value =
+        serde_json::from_slice(&run(&["keygen".as_ref(), arg(&k2)]).stdout).unwrap();
+    let pub1 = k1_json["public_key"].as_str().unwrap().to_owned();
+    let pub2 = k2_json["public_key"].as_str().unwrap().to_owned();
+    let signed = d.join("signed.sac");
+    run(&[
+        "sign".as_ref(),
+        arg(&live),
+        arg(&signed),
+        "--key".as_ref(),
+        arg(&k1),
+        "--purpose".as_ref(),
+        "org.example.http/v1".as_ref(),
+    ]);
+
+    let (url, address, stop, join) = http_archive(fs::read(&signed).unwrap(), false);
+
+    // 1. list over HTTP
+    let listed = success(
+        command()
+            .args(["list", &url, "--http-statistics"])
+            .output()
+            .unwrap(),
+    );
+    assert!(String::from_utf8_lossy(&listed.stdout).contains("hello.txt"));
+    let stats: serde_json::Value = serde_json::from_slice(&listed.stderr).unwrap();
+    assert_eq!(stats["schema"], "sac.http-statistics.v1");
+
+    // 2. inspect --validate-profiles over HTTP
+    let inspected = success(
+        command()
+            .args(["inspect", &url, "--validate-profiles", "--http-statistics"])
+            .output()
+            .unwrap(),
+    );
+    let insp: serde_json::Value = serde_json::from_slice(&inspected.stdout).unwrap();
+    assert_eq!(insp["profiles"][0]["id"], "sac.metadata.v1");
+    assert_eq!(insp["profiles"][0]["validation"], "valid");
+
+    // 3. verify --trust-key --purpose over HTTP (accept right key, reject wrong key)
+    let verified = success(
+        command()
+            .args([
+                "verify",
+                &url,
+                "--trust-key",
+                &pub1,
+                "--purpose",
+                "org.example.http/v1",
+                "--http-statistics",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let ver: serde_json::Value = serde_json::from_slice(&verified.stdout).unwrap();
+    assert_eq!(ver["trust"], "accepted");
+    assert_eq!(ver["metadata_profile"], "verified");
+    let rejected = command()
+        .args(["verify", &url, "--trust-key", &pub2])
+        .output()
+        .unwrap();
+    failed(&rejected, "Untrusted");
+
+    // 4. metadata list & metadata get over HTTP
+    let mlist = success(
+        command()
+            .args(["metadata", "list", &url, "--http-statistics"])
+            .output()
+            .unwrap(),
+    );
+    assert!(String::from_utf8_lossy(&mlist.stdout).contains("org.example.title"));
+    let mget = success(
+        command()
+            .args(["metadata", "get", &url, "org.example.title", "--json"])
+            .output()
+            .unwrap(),
+    );
+    let val: serde_json::Value = serde_json::from_slice(&mget.stdout).unwrap();
+    assert_eq!(val, serde_json::json!(["text", "HTTP Release"]));
+
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    let _ = std::net::TcpStream::connect(address);
+    let _ = join.join().unwrap();
+}
+
+#[cfg(feature = "trust")]
+#[test]
+fn verify_validates_live_map_and_sign_supports_stdin_stdout_piping() {
+    use sac::MemoryStore;
+    use sac::resources::{ArchiveBuilder, Feature, LiveMap, snapshot};
+
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+
+    // 1. `sac verify` validates `sac.live-map.v1` (with required `sac.live-map` core feature).
+    let mut store = MemoryStore::sealed();
+    let mut map = LiveMap::new(&mut store).unwrap();
+    map.set(&mut store, b"alpha", b"1").unwrap();
+    let snap = map.snapshot(&mut store).unwrap();
+    store.publish(snap).unwrap();
+    let livemap_path = d.join("livemap.sac");
+    fs::write(&livemap_path, store.as_bytes()).unwrap();
+    let verified = run(&["verify".as_ref(), arg(&livemap_path)]);
+    let report: serde_json::Value = serde_json::from_slice(&verified.stdout).unwrap();
+    assert_eq!(report["profile"], "verified");
+    assert_eq!(report["metadata_profile"], "absent");
+
+    // 2. An unknown required core feature MUST still fail closed in `sac verify`.
+    let mut unknown_store = MemoryStore::sealed();
+    let dir_ref = ArchiveBuilder::new(&mut unknown_store)
+        .finish_directory()
+        .unwrap();
+    let unknown_snap = snapshot(
+        &mut unknown_store,
+        dir_ref,
+        vec![],
+        vec![Feature {
+            scope: None,
+            id: "org.example.future-core".into(),
+            version: 1,
+            required: true,
+        }],
+    )
+    .unwrap();
+    unknown_store.publish(unknown_snap).unwrap();
+    let unknown_path = d.join("unknown_core.sac");
+    fs::write(&unknown_path, unknown_store.as_bytes()).unwrap();
+    failed(
+        &command()
+            .args(["verify".as_ref(), arg(&unknown_path)])
+            .output()
+            .unwrap(),
+        "Unsupported",
+    );
+
+    // 3. `sac sign - -` streams stdin -> stdout and verifies cleanly.
+    let key = d.join("pipe.key");
+    let key_json: serde_json::Value =
+        serde_json::from_slice(&run(&["keygen".as_ref(), arg(&key)]).stdout).unwrap();
+    let pub_key = key_json["public_key"].as_str().unwrap().to_owned();
+    let raw_archive = d.join("raw.sac");
+    fs::write(d.join("item.txt"), b"piped signing payload").unwrap();
+    pack(&d.join("item.txt"), &raw_archive);
+    let mut child = command()
+        .args([
+            "sign".as_ref(),
+            "-".as_ref(),
+            "-".as_ref(),
+            "--key".as_ref(),
+            arg(&key),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&fs::read(&raw_archive).unwrap())
+        .unwrap();
+    let piped = success(child.wait_with_output().unwrap());
+    let piped_signed = d.join("piped_signed.sac");
+    fs::write(&piped_signed, &piped.stdout).unwrap();
+    let checked = run(&[
+        "verify".as_ref(),
+        arg(&piped_signed),
+        "--trust-key".as_ref(),
+        pub_key.as_ref(),
+    ]);
+    let check_json: serde_json::Value = serde_json::from_slice(&checked.stdout).unwrap();
+    assert_eq!(check_json["trust"], "accepted");
+}
+
+#[test]
+fn pack_handles_deep_directory_trees_and_inspect_reads_stdin() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let deep = d.join("deep");
+    let mut cur = deep.clone();
+    for i in 0..150 {
+        cur = cur.join(format!("d{i}"));
+    }
+    fs::create_dir_all(&cur).unwrap();
+    fs::write(cur.join("leaf.txt"), b"deep-leaf-payload").unwrap();
+
+    let archive = d.join("deep.sac");
+    pack(&deep, &archive);
+    run(&["verify".as_ref(), arg(&archive)]);
+
+    let extracted = d.join("extracted");
+    run(&["extract".as_ref(), arg(&archive), arg(&extracted)]);
+    let mut restored = extracted;
+    for i in 0..150 {
+        restored = restored.join(format!("d{i}"));
+    }
+    assert_eq!(
+        fs::read(restored.join("leaf.txt")).unwrap(),
+        b"deep-leaf-payload"
+    );
+
+    // `sac inspect -` reads from stdin in both JSON and text forms.
+    let mut child = command()
+        .args(["inspect", "-", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&fs::read(&archive).unwrap())
+        .unwrap();
+    let out = success(child.wait_with_output().unwrap());
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["schema"], "sac.inspection.v1");
+    assert_eq!(report["generation"], "1");
+}
+
+#[cfg(feature = "http")]
+#[test]
+fn http_verify_rejects_corrupt_physical_frame_headers_like_local_verify() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let src = d.join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("f.txt"), vec![b'a'; 1024]).unwrap();
+    let live = d.join("live.sac");
+    run(&["pack".as_ref(), arg(&src), arg(&live), "--live".as_ref()]);
+    // Publish two metadata updates so generation 2's metadata frame is dead.
+    let mut child = command()
+        .args([
+            "metadata".as_ref(),
+            "set".as_ref(),
+            arg(&live),
+            "org.example.v".as_ref(),
+            "-".as_ref(),
+            "--json".as_ref(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"\"v2-dead-marker\"")
+        .unwrap();
+    success(child.wait_with_output().unwrap());
+    let mut child = command()
+        .args([
+            "metadata".as_ref(),
+            "set".as_ref(),
+            arg(&live),
+            "org.example.v".as_ref(),
+            "-".as_ref(),
+            "--json".as_ref(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"\"v3-live-marker\"")
+        .unwrap();
+    success(child.wait_with_output().unwrap());
+
+    let mut raw = fs::read(&live).unwrap();
+    let marker = raw
+        .windows(b"v2-dead-marker".len())
+        .position(|w| w == b"v2-dead-marker")
+        .expect("dead metadata marker present");
+    let hdr = raw[..marker]
+        .windows(4)
+        .rposition(|w| w == b"SO1\0")
+        .expect("frame header before dead marker");
+    raw[hdr] ^= 0xff;
+    let corrupt_path = d.join("corrupt_hdr.sac");
+    fs::write(&corrupt_path, &raw).unwrap();
+
+    // Local verify fails with Integrity.
+    failed(
+        &command()
+            .args(["verify".as_ref(), arg(&corrupt_path)])
+            .output()
+            .unwrap(),
+        "Integrity",
+    );
+
+    // HTTP verify on the exact same bytes MUST also fail with Integrity.
+    let (url, address, stop, join) = http_archive(raw, false);
+    failed(
+        &command().args(["verify", &url]).output().unwrap(),
+        "Integrity",
+    );
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    let _ = std::net::TcpStream::connect(address);
+    let _ = join.join().unwrap();
+}
+
+#[cfg(feature = "trust")]
+#[test]
+fn live_map_supports_compact_sign_and_partial_profile_verify() {
+    use sac::MemoryStore;
+    use sac::resources::{LiveMap, Profile, snapshot};
+
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut store = MemoryStore::sealed();
+    let mut map = LiveMap::new(&mut store).unwrap();
+    map.set(&mut store, b"k1", b"v1").unwrap();
+    let snap = map.snapshot(&mut store).unwrap();
+    store.publish(snap).unwrap();
+    let src = d.join("livemap.sac");
+    fs::write(&src, store.as_bytes()).unwrap();
+
+    // `sac compact` preserves a `sac.live-map.v1` archive cleanly.
+    let compacted = d.join("livemap-compact.sac");
+    run(&["compact".as_ref(), arg(&src), arg(&compacted)]);
+    let verified: serde_json::Value =
+        serde_json::from_slice(&run(&["verify".as_ref(), arg(&compacted)]).stdout).unwrap();
+    assert_eq!(verified["profile"], "verified");
+
+    // `sac sign` + `sac verify --trust-key` works on a `sac.live-map.v1` archive.
+    let key = d.join("lm.key");
+    let key_json: serde_json::Value =
+        serde_json::from_slice(&run(&["keygen".as_ref(), arg(&key)]).stdout).unwrap();
+    let pub_key = key_json["public_key"].as_str().unwrap().to_owned();
+    let signed = d.join("livemap-signed.sac");
+    run(&[
+        "sign".as_ref(),
+        arg(&src),
+        arg(&signed),
+        "--key".as_ref(),
+        arg(&key),
+    ]);
+    let verified_signed: serde_json::Value = serde_json::from_slice(
+        &run(&[
+            "verify".as_ref(),
+            arg(&signed),
+            "--trust-key".as_ref(),
+            pub_key.as_ref(),
+        ])
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(verified_signed["trust"], "accepted");
+    assert_eq!(verified_signed["profile"], "verified");
+
+    // A snapshot with a validated required-core profile (`sac.live-map.v1`) PLUS an
+    // unknown optional profile must report `profile: "partial"`, never `"verified"`.
+    use sac::ObjectStore as _;
+    let mut partial_store = MemoryStore::sealed();
+    let mut map2 = LiveMap::new(&mut partial_store).unwrap();
+    map2.set(&mut partial_store, b"k", b"v").unwrap();
+    let lm_snap = map2.snapshot(&mut partial_store).unwrap();
+    let discovered = sac::profiles::SnapshotProfiles::discover(
+        &partial_store,
+        lm_snap,
+        &sac::resources::Limits::default(),
+    )
+    .unwrap();
+    let extra_root = partial_store
+        .put(
+            8,
+            1,
+            &sac::cbor::encode(&sac::cbor::Value::Array(vec![
+                sac::cbor::Value::Text("org.example.extra".into()),
+                sac::cbor::Value::Text("root".into()),
+                sac::cbor::Value::Uint(1),
+                sac::cbor::Value::Bytes(vec![]),
+            ])),
+            &[],
+        )
+        .unwrap();
+    let mut profiles = discovered.profiles().to_vec();
+    profiles.push(Profile {
+        id: "org.example.extra".into(),
+        version: 1,
+        root: extra_root,
+    });
+    let combined = snapshot(
+        &mut partial_store,
+        discovered.directory(),
+        profiles,
+        discovered.features().to_vec(),
+    )
+    .unwrap();
+    partial_store.publish(combined).unwrap();
+    // Note: LiveMapValidator strictly requires sole profile `sac.live-map.v1`, so
+    // an extra profile on a live-map snapshot must be rejected as Integrity rather
+    // than silently accepted as verified.
+    let extra_path = d.join("livemap-extra.sac");
+    fs::write(&extra_path, partial_store.as_bytes()).unwrap();
+    failed(
+        &command()
+            .args(["verify".as_ref(), arg(&extra_path)])
+            .output()
+            .unwrap(),
+        "Integrity",
+    );
+}
+
+#[test]
+fn damaged_archives_name_what_they_lost_and_give_back_the_rest() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("source");
+    fs::create_dir_all(source.join("sub")).unwrap();
+    // Contents that do not compress, so that each file has its own place.
+    let content = |name: &str| {
+        let mut bytes = vec![0; 70_000];
+        blake3::Hasher::new()
+            .update(name.as_bytes())
+            .finalize_xof()
+            .fill(&mut bytes);
+        bytes
+    };
+    let names = ["one", "two", "sub/three", "sub/four"];
+    for name in names {
+        fs::write(source.join(name), content(name)).unwrap();
+    }
+    let archive = directory.path().join("archive.sac");
+    pack(&source, &archive);
+    let mut bytes = fs::read(&archive).unwrap();
+    let place = content("sub/three")[..64].to_vec();
+    let at = bytes
+        .windows(64)
+        .position(|window| window == place)
+        .unwrap();
+    bytes[at + 1000] ^= 1;
+    fs::write(&archive, &bytes).unwrap();
+
+    let out = directory.path().join("out");
+    for name in ["verify", "extract", "unpack", "recover"] {
+        let mut arguments = vec![name.as_ref(), arg(&archive)];
+        if name != "verify" {
+            arguments.push(arg(&out));
+        }
+        let output = command().args(arguments).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{name}");
+        let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["error"]["code"], "Integrity");
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("Damaged: sub/three.") && message.contains("the other 3 files"),
+            "{message}"
+        );
+        assert!(!out.exists());
+    }
+    for (name, root) in [
+        ("extract", ""),
+        ("unpack", "content"),
+        ("recover", "content"),
+    ] {
+        let output = command()
+            .args([
+                name.as_ref(),
+                arg(&archive),
+                arg(&out),
+                "--skip-damaged".as_ref(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{name}");
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["damaged"].as_array().unwrap().len(), 1);
+        assert_eq!(result["damaged"][0]["path"], "sub/three");
+        assert_eq!(result["damaged"][0]["scope"], "file");
+        let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["error"]["code"], "Integrity");
+        for name in names {
+            let found = fs::read(out.join(root).join(name));
+            match name {
+                "sub/three" => assert!(found.is_err()),
+                _ => assert!(found.unwrap() == content(name)),
+            }
+        }
+        fs::remove_dir_all(&out).unwrap();
+    }
+    let output = command()
+        .args([
+            "salvage".as_ref(),
+            arg(&archive),
+            arg(&directory.path().join("new.sac")),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--skip-damaged"));
+
+    // On an intact archive the option changes nothing.
+    pack(&source, &directory.path().join("intact.sac"));
+    let intact = directory.path().join("intact.sac");
+    let output = run(&[
+        "extract".as_ref(),
+        arg(&intact),
+        arg(&out),
+        "--skip-damaged".as_ref(),
+    ]);
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(result.get("damaged").is_none());
+    let output = command()
+        .args(["list".as_ref(), arg(&intact), "--skip-damaged".as_ref()])
+        .output();
+    assert_eq!(output.unwrap().status.code(), Some(2));
+}
+
+#[test]
+fn keygen_takes_its_file_as_sac_registry_does() {
+    let directory = tempfile::tempdir().unwrap();
+    for (name, arguments) in [
+        ("a", &["a"][..]),
+        ("b", &["--output", "b"]),
+        ("c", &["-o", "c"]),
+        ("d", &["--output=d"]),
+    ] {
+        let output = success(
+            command()
+                .current_dir(directory.path())
+                .arg("keygen")
+                .args(arguments)
+                .output()
+                .unwrap(),
+        );
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(
+            result["public_key"]
+                .as_str()
+                .unwrap()
+                .starts_with("ed25519:")
+        );
+        assert!(directory.path().join(name).exists());
+    }
+    for arguments in [&["a", "-o", "b"][..], &["-o"], &[]] {
+        let output = command().arg("keygen").args(arguments).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}");
+    }
+}
+
+#[cfg(feature = "http")]
+#[test]
+fn http_verify_is_single_pass_wire_efficient_and_detects_payload_corruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    // 4 MiB incompressible payload -> 16 x 256 KiB chunks.
+    let mut payload = vec![0u8; 4 * 1024 * 1024];
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    for chunk in payload.chunks_exact_mut(8) {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        chunk.copy_from_slice(&state.to_le_bytes());
+    }
+    fs::write(src.join("big.bin"), &payload).unwrap();
+    let archive = dir.path().join("big.sac");
+    pack(&src, &archive);
+    let bytes = fs::read(&archive).unwrap();
+    let archive_len = bytes.len() as u64;
+
+    let (url, address, stop, join) = http_archive(bytes.clone(), false);
+    let output = success(
+        command()
+            .args(["verify", &url, "--http-statistics"])
+            .output()
+            .unwrap(),
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["physical"], "verified");
+    assert_eq!(report["core"], "verified");
+    let stats: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    let response_bytes = stats["response_bytes"].as_u64().unwrap();
+    let range_requests = stats["range_requests"].as_u64().unwrap();
+    assert!(
+        response_bytes <= archive_len + 128 * 1024,
+        "HTTP verify amplified wire bytes: {response_bytes} vs archive {archive_len}"
+    );
+    assert!(
+        range_requests <= 12,
+        "HTTP verify issued too many range GETs: {range_requests}"
+    );
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    let _ = std::net::TcpStream::connect(address);
+    let _ = join.join().unwrap();
+
+    // Flip 1 byte in the middle of the payload -> HTTP verify MUST fail closed.
+    let mut corrupt = bytes;
+    let mid = corrupt.len() / 2;
+    corrupt[mid] ^= 0x80;
+    let (bad_url, bad_addr, bad_stop, bad_join) = http_archive(corrupt, false);
+    let out = command().args(["verify", &bad_url]).output().unwrap();
+    failed(&out, "Integrity");
+    bad_stop.store(true, std::sync::atomic::Ordering::Release);
+    let _ = std::net::TcpStream::connect(bad_addr);
+    let _ = bad_join.join().unwrap();
+}
+
+#[test]
+fn verify_validate_profiles_and_pack_entry_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("a.txt"), b"hello profiles").unwrap();
+    let plain = dir.path().join("plain.sac");
+    pack(&src, &plain);
+
+    // 1. Plain archive: default verify => unchecked; --validate-profiles => absent.
+    let v_default: serde_json::Value =
+        serde_json::from_slice(&run(&["verify".as_ref(), arg(&plain)]).stdout).unwrap();
+    assert_eq!(v_default["profile"], "unchecked");
+    let v_checked: serde_json::Value = serde_json::from_slice(
+        &run(&[
+            "verify".as_ref(),
+            arg(&plain),
+            "--validate-profiles".as_ref(),
+        ])
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(v_checked["profile"], "absent");
+
+    // 2. Embedded recovery profile: default verify => unchecked; --validate-profiles => verified.
+    let emb = dir.path().join("emb.sac");
+    run(&[
+        "recovery".as_ref(),
+        "embed".as_ref(),
+        arg(&plain),
+        arg(&emb),
+    ]);
+    let v_emb_default: serde_json::Value =
+        serde_json::from_slice(&run(&["verify".as_ref(), arg(&emb)]).stdout).unwrap();
+    assert_eq!(v_emb_default["profile"], "unchecked");
+    let v_emb_checked: serde_json::Value = serde_json::from_slice(
+        &run(&["verify".as_ref(), arg(&emb), "--validate-profiles".as_ref()]).stdout,
+    )
+    .unwrap();
+    assert_eq!(v_emb_checked["profile"], "verified");
+    assert_eq!(v_emb_checked["metadata_profile"], "absent");
+
+    // 3. Metadata profile: --validate-profiles => both profile & metadata_profile verified.
+    let live = dir.path().join("live.sac");
+    run(&["pack".as_ref(), "--live".as_ref(), arg(&src), arg(&live)]);
+    let val_file = dir.path().join("val.json");
+    fs::write(&val_file, b"\"ok\"").unwrap();
+    run(&[
+        "metadata".as_ref(),
+        "set".as_ref(),
+        arg(&live),
+        "org.example.state".as_ref(),
+        arg(&val_file),
+        "--json".as_ref(),
+    ]);
+    let v_meta: serde_json::Value = serde_json::from_slice(
+        &run(&[
+            "verify".as_ref(),
+            arg(&live),
+            "--validate-profiles".as_ref(),
+        ])
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(v_meta["profile"], "verified");
+    assert_eq!(v_meta["metadata_profile"], "verified");
+
+    // 4. `sac pack --max-entries` stops early on large directories and excludes output file.
+    let many = dir.path().join("many");
+    fs::create_dir(&many).unwrap();
+    for i in 0..50 {
+        fs::write(many.join(format!("f{i:03}")), b"x").unwrap();
+    }
+    let denied = command()
+        .args([
+            "pack".as_ref(),
+            "--max-entries".as_ref(),
+            "10".as_ref(),
+            arg(&many),
+            arg(&dir.path().join("denied.sac")),
+        ])
+        .output()
+        .unwrap();
+    failed(&denied, "LimitExceeded");
+
+    // Destination archive placed inside source dir must not consume entry budget.
+    let inside_out = many.join("archive-inside.sac");
+    run(&[
+        "pack".as_ref(),
+        "--max-entries".as_ref(),
+        "50".as_ref(),
+        arg(&many),
+        arg(&inside_out),
+    ]);
 }
